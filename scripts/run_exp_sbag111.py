@@ -2,18 +2,18 @@
 (hv = 80 eV, ke = 47 eV, N = 20,096, 6.02 GiB dense, rho(K) = 2.59) and compare
 against digitized experiment, exact LU (curves.npz), and factorised series (order 6).
 """
-import csv, json, math, os, pathlib, shutil, subprocess, time
+import csv, json, math, os, pathlib, shutil, subprocess, sys, time
 import numpy as np
 from ase import Atoms
 from ase.build import fcc111
 
-ROOT = pathlib.Path("/home/mohammed/Desktop/REAL-WORK/msspec_sweep_se_gpu")
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "work" / "exp_sbag111"
 WORK.mkdir(parents=True, exist_ok=True)
 SRC = str(ROOT / "code" / "src")
-PY = "/home/mohammed/Desktop/REAL-WORK/msspec_SE_SWEEP/msspec_standard/_venv/bin/python"
-EXP_CSV = pathlib.Path("/home/mohammed/Desktop/REAL-WORK/Conv_EYE/results/exp_sbag111/exp_cruguel1997_digitized.csv")
-CURVES_NPZ = pathlib.Path("/home/mohammed/Desktop/REAL-WORK/Conv_EYE/results/exp_sbag111/curves.npz")
+PY = os.environ.get("PYTHON", sys.executable)
+EXP_CSV = pathlib.Path(os.environ.get("SBAG_EXP_CSV", str(ROOT / "data" / "exp_cruguel1997_digitized.csv")))
+CURVES_NPZ = pathlib.Path(os.environ.get("SBAG_CURVES_NPZ", str(ROOT / "data" / "curves.npz")))
 
 def build_sbag_cluster(radius=13.0, a=4.0853):
     slab = fcc111("Ag", size=(17, 17, 7), a=a)

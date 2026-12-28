@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "msspec_se_sweep: Matrix-Free Forward-Backward Multiple-Scattering Series for MsSpec"
+message: "If you use this software in academic work, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Benaissa
+    given-names: Mohammed
+    orcid: "https://orcid.org/0000-0003-4727-3658"
+    affiliation: "Abou Bekr Belkaid University of Tlemcen, Tlemcen, Algeria"
+license: GPL-3.0-or-later
+repository-code: "https://github.com/medmo13/msspec_se_sweep"
+keywords:
+  - MsSpec
+  - photoelectron diffraction
+  - multiple scattering
+  - forward-backward series
+  - Watson series
+  - OpenMP
+  - CUDA

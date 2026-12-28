@@ -2,18 +2,18 @@
 on all 7 crossover cases + Sb/Ag(111) with outward ordering and MP GPU backend.
 Zero /tmp writes.
 """
-import json, math, os, pathlib, re, subprocess
+import json, math, os, pathlib, re, subprocess, sys
 import numpy as np
 
-ROOT = pathlib.Path("/home/mohammed/Desktop/REAL-WORK/msspec_sweep_se_gpu")
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORK = ROOT / "work" / "fixed_order_check"
 WORK.mkdir(parents=True, exist_ok=True)
 SRC = str(ROOT / "code" / "src")
-PY = "/home/mohammed/Desktop/REAL-WORK/msspec_SE_SWEEP/msspec_standard/_venv/bin/python"
+PY = os.environ.get("PYTHON", sys.executable)
 RSI_CHILD = ROOT / "work" / "rsi_lab" / "rsi_child.py"
 SBAG_CHILD = ROOT / "work" / "exp_sbag111" / "sbag_child.py"
 SBAG_CL = ROOT / "work" / "exp_sbag111" / "sbag_cfg1.json"
-CURVES_NPZ = pathlib.Path("/home/mohammed/Desktop/REAL-WORK/Conv_EYE/results/exp_sbag111/curves.npz")
+CURVES_NPZ = pathlib.Path(os.environ.get("SBAG_CURVES_NPZ", str(ROOT / "data" / "curves.npz")))
 OUT_JSON = ROOT / "work" / "fixed_order_results.json"
 
 SPECS = [

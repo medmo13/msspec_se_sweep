@@ -1,73 +1,115 @@
 # msspec_se_sweep
 
-Matrix-free **forward–backward regrouped multiple-scattering series** module (`K = K_f + K_b`) for photoelectron diffraction (PED) inside MsSpec, supporting fixed scattering order `m`, outward-from-emitter radial ordering, distinct-bond axial caching, and an optional mixed-precision CUDA backend (FP32 inner contractions, FP64 outer state vectors and truncation diagnostics).
-
-> **Status:** Research companion repository released under the GNU General Public License v3.0 (GPLv3). No unpublished manuscripts are included in this repository.
+Complete, standalone, buildable **MsSpec** codebase integrating the matrix-free **forward–backward regrouped multiple-scattering series** ($\mathbf{K} = \mathbf{K}_{\mathrm{f}} + \mathbf{K}_{\mathrm{b}}$) for photoelectron diffraction (PED), with radial outward atom ordering, distinct-bond caching, OpenMP CPU execution, and mixed-precision CUDA acceleration.
 
 ## Overview
 
-For a finite cluster of $N_{\mathrm{at}}$ atoms and total angular-momentum dimension $N = \sum_a (\ell_{\max,a} + 1)^2$, the scattering path operator satisfies
+Quantitative PED solves the finite-cluster multiple-scattering linear system
 
-$$(\mathbf{I} - \mathbf{K})\boldsymbol{\tau} = \mathbf{b}, \qquad \mathbf{K} = \mathbf{G}_0\mathbf{T}.$$
+$$(\mathbf{I} - \mathbf{K})\,\boldsymbol{\tau} = \mathbf{b}, \qquad \mathbf{K} = \mathbf{G}_0\mathbf{T},$$
 
-Ordering atoms radially outward from the emitting core hole splits $\mathbf{K} = \mathbf{K}_{\mathrm{f}} + \mathbf{K}_{\mathrm{b}}$ into forward ($i > j$) and backward ($i < j$) hops. At unit damping ($\omega = 1$), the order-$m$ partial sum
+where $\mathbf{G}_0$ is the free-electron propagator, $\mathbf{T}$ collects the single-site atomic scattering matrices, and $\mathbf{b}$ is the dipole-excited core-hole source. Direct dense matrix inversion requires $O(N^2)$ storage, while the standard Watson path series diverges whenever the spectral radius satisfies $\rho(\mathbf{K}) \ge 1$ (common at low kinetic energies $E_k \lesssim 100\text{ eV}$ and for strongly scattering crystals).
 
-$$\boldsymbol{\tau}^{(m)} = \sum_{q=0}^{m-1} \bigl[(\mathbf{I}-\mathbf{K}_{\mathrm{f}})^{-1}\mathbf{K}_{\mathrm{b}}\bigr]^q (\mathbf{I}-\mathbf{K}_{\mathrm{f}})^{-1}\mathbf{b}$$
+Ordering atomic sites radially outward from the emitting core hole splits the kernel into outgoing ($\mathbf{K}_{\mathrm{f}}$, $i > j$) and backscattering ($\mathbf{K}_{\mathrm{b}}$, $i < j$) parts. At fixed scattering order $m$ and damping $\omega \in (0, 1]$, the partial sum is
 
-collects all forward chains of arbitrary length and every path with at most $m-1$ backward hops. Damping ($\omega \in (0, 1]$) yields the reweighted series $\boldsymbol{\tau}^{(m)} = \sum_{q=0}^{m-1} \mathbf{M}_\omega^q \mathbf{c}_\omega$, with $\mathbf{M}_\omega = (\mathbf{I}-\omega\mathbf{K}_{\mathrm{f}})^{-1}[(1-\omega)\mathbf{I}+\omega\mathbf{K}_{\mathrm{b}}]$ and $\mathbf{c}_\omega = \omega(\mathbf{I}-\omega\mathbf{K}_{\mathrm{f}})^{-1}\mathbf{b}$.
+$$\boldsymbol{\tau}^{(m)} = \sum_{q=0}^{m-1} \mathbf{M}_\omega^{\,q}\mathbf{c}_\omega, \qquad \mathbf{M}_\omega = (\mathbf{I} - \omega\mathbf{K}_{\mathrm{f}})^{-1}\!\left[(1 - \omega)\mathbf{I} + \omega\mathbf{K}_{\mathrm{b}}\right], \qquad \mathbf{c}_\omega = \omega(\mathbf{I} - \omega\mathbf{K}_{\mathrm{f}})^{-1}\mathbf{b}.$$
 
-Each scattering order requires a single streamed matrix-free pass and $O(N n_c)$ vector storage (plus a bounded optional bond cache), enabling full multiple-scattering calculations when dense LU exceeds host RAM or GPU VRAM and when the Watson path series diverges ($\rho(\mathbf{K}) \ge 1$).
+Each scattering order performs one streamed matrix-free pass storing only vectors of length $N$ per dipole-allowed source column.
 
-## Repository Layout
+## Features
+
+- **Complete runnable MsSpec package:** Full Fortran, Python, and C++/CUDA build tree (`code/`) including `PHAGEN`, matrix inversion, factorised Rehr–Albers series expansion, and the matrix-free forward–backward series.
+- **Fixed-order and residual-checked modes:** Supports fixed scattering order $m$ (`MSSPEC_SWEEP_CONVERGE=0`) with a single post-order residual diagnostic, and optional residual-checked stopping (`MSSPEC_SWEEP_CONVERGE=1`).
+- **Radial outward ordering and bond caching:** Orders atoms outward from the emitter and caches distinct Wigner-$D$ rotations and axial translation factors up to a configurable memory cap.
+- **CPU (OpenMP) and CUDA GPU backends:** Builds cleanly on CPU with `gfortran`/`OpenMP` and on NVIDIA GPUs with `CUDA=1` (single-precision inner contractions with double-precision state vectors and residuals).
+- **Self-contained verification:** Includes `./install.sh --test` (Au(001) `4f` at `30 eV` vs. dense LU) and algebraic verification scripts in `scripts/`.
+
+## Repository Structure
 
 ```text
-src/
-  fortran/
-    axb_mat_ms_la.f      # Driver hook inside MsSpec INV_MAT_MS
-    ms_sweep_mf.f        # Matrix-free forward-backward series & distinct-bond cache
-  gpu/
-    ms_sweep_gpu.cu      # Mixed-precision CUDA backend (FP32 inner / FP64 outer)
-scripts/
-  check_paths.py         # Explicit backward-hop path enumeration verification
-  check_sor_identities.py# Algebraic identity verification (Wu & Tong 1999)
-  check_wutong_claim.py  # Random-kernel spectral radius tests
-  fig_c10.py             # Spectral comparison script
-  run_fixed_order_check.py # Fixed-order GPU verification driver
-  run_exp_sbag111.py     # Substitutional Sb/Ag(111) Sb 4d validation driver
-LICENSE                  # GNU General Public License v3.0
+msspec_se_sweep/
+├── code/                    # Complete MsSpec source tree (Python, Fortran, C++/CUDA, docs)
+│   └── src/msspec/spec/fortran/
+│       ├── phd_mi_noso_nosp_nosym/
+│       │   ├── axb_mat_ms_la.f        # Solver dispatch & environment-variable controls
+│       │   ├── ms_sweep_mf.f          # Matrix-free OpenMP CPU forward–backward series
+│       │   └── ms_sweep_gpu_stub.f    # CPU-only stub when SWEEP_CUDA=0
+│       └── gpu/
+│           └── ms_sweep_gpu.cu        # Mixed-precision CUDA forward–backward backend
+├── examples/                # Runnable verification example (LU vs. forward–backward series)
+├── scripts/                 # Algebraic checks and figure/validation scripts
+├── install.sh               # Automated build, optional pip install, and verification script
+├── CITATION.cff             # Citation metadata
+├── .zenodo.json             # Zenodo archive metadata
+└── LICENSE                  # GNU General Public License v3.0
 ```
 
-## Integration & Build
+## Installation
 
-Drop the files under `src/fortran/` and `src/gpu/` into a matching MsSpec `phd_mi_noso_nosp_nosym` build tree and compile with OpenMP (and CUDA when enabling the GPU backend):
+### Prerequisites
+
+- Linux with `gfortran`, `make`, `LAPACK`/`BLAS`, and `OpenMP`
+- Python $\ge 3.5$ with `numpy`, `scipy`, and `ase` (plus `meson` and `ninja` on Python $\ge 3.12$)
+- Optional: NVIDIA CUDA Toolkit (`nvcc`) for `--cuda` GPU acceleration
+
+### Build and Verify (CPU)
 
 ```bash
-make phd_mi MI_CUDA=0 SWEEP_CUDA=1
+git clone https://github.com/medmo13/msspec_se_sweep.git
+cd msspec_se_sweep
+./install.sh --test
 ```
 
-## Key Environment Variables
+### Build and Verify (CPU + CUDA GPU)
 
-| Variable | Default | Purpose |
+```bash
+./install.sh --cuda --test
+```
+
+Pass `--pip` to install `msspec` directly into the active Python environment (`./install.sh --pip --cuda --test`), or override `PYTHON=/path/to/python`, `CUDA_ARCH=sm_86`, or `SWEEP_CUDA_ARCH=sm_86`.
+
+## Quickstart
+
+```bash
+export PYTHONPATH="$PWD/code/src:${PYTHONPATH:-}"
+export MSSPEC_TEST_SWEEP_SERIES=2
+export MSSPEC_SWEEP_ORDERING=outward
+export MSSPEC_SWEEP_OMEGA=0.75
+export MSSPEC_SWEEP_CONVERGE=0
+export MSSPEC_SWEEP_ORDER=15
+export MSSPEC_CPEB_FAST_ACTION=1 # required for bond-cache / GPU backend
+export MSSPEC_SWEEP_GPU=0        # set to 1 when built with --cuda
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=1
+
+python3 examples/run_forward_backward_example.py
+```
+
+Add `--gpu` when built with `./install.sh --cuda` to exercise the mixed-precision CUDA backend.
+
+## Environment Variables
+
+| Variable | Default | Description |
 | --- | --- | --- |
 | `MSSPEC_TEST_SWEEP_SERIES` | `0` | Set to `2` to enable the matrix-free forward–backward series |
-| `MSSPEC_SWEEP_CONVERGE` | `1` | `0`: fixed scattering order `m`; `1`: optional residual-checked order selection |
-| `MSSPEC_SWEEP_ORDER` | `3` | Fixed order `m` (when `CONVERGE=0`) or minimum checked order |
-| `MSSPEC_SWEEP_MAXORDER` | `40` | Maximum order when `CONVERGE=1` |
-| `MSSPEC_SWEEP_RTOL` | `1e-3` | Relative truncation-residual tolerance |
-| `MSSPEC_SWEEP_OMEGA` | `0.75` | Damping factor $\omega \in (0, 1]$ |
-| `MSSPEC_SWEEP_ORDERING` | `file` | Atom ordering: `outward` (recommended), `file`, or `shell` |
+| `MSSPEC_SWEEP_CONVERGE` | `1` | `0`: fixed scattering order $m$; `1`: residual-checked order selection |
+| `MSSPEC_SWEEP_ORDER` | `3` | Fixed order $m$ (`CONVERGE=0`) or minimum checked order (`CONVERGE=1`) |
+| `MSSPEC_SWEEP_MAXORDER` | `40` | Maximum scattering order when `CONVERGE=1` |
+| `MSSPEC_SWEEP_RTOL` | `1e-3` | Relative truncation-residual tolerance $\varepsilon$ |
+| `MSSPEC_SWEEP_OMEGA` | `0.75` | Real damping parameter $\omega \in (0, 1]$ |
+| `MSSPEC_SWEEP_ORDERING` | `file` | Atom ordering: `outward`, `file`, or `shell` |
 | `MSSPEC_SWEEP_SHELL_TOL` | `0.05` | Radial shell width (Å) when `ORDERING=shell` |
-| `MSSPEC_SWEEP_BOND_CACHE` | `1` | Enable distinct-bond Wigner-$D$ and shell caching (`1e-5` Å dedup) |
+| `MSSPEC_SWEEP_BOND_CACHE` | `1` | Enable distinct-bond Wigner-$D$ and shell caching ($10^{-5}$ Å tolerance) |
 | `MSSPEC_SWEEP_BOND_MAXMB` | `256` | Cache memory cap (MiB) |
-| `MSSPEC_SWEEP_GPU` | `0` | Set to `1` to enable mixed-precision CUDA backend |
-| `MSSPEC_SWEEP_GPU_GRAPH` | `1` | Enable CUDA Graph capture per scattering order |
-| `MSSPEC_SWEEP_GPU_TILES` | auto | Source-atom tile count (`16` for $N_{\mathrm{at}} \ge 128$) |
-
-When `MSSPEC_SWEEP_CONVERGE=1` and a run does not meet the target residual within `MAXORDER` (or diverges), it exits explicitly with status `STOP 96` rather than falling back silently to dense LU.
+| `MSSPEC_CPEB_FAST_ACTION` | `0` | Set to `1` to enable fast axial bond-cache path (required for GPU backend) |
+| `MSSPEC_SWEEP_GPU` | `0` | Set to `1` to enable the mixed-precision CUDA backend |
+| `MSSPEC_SWEEP_GPU_GRAPH` | `1` | Enable CUDA graph capture per scattering order |
+| `MSSPEC_SWEEP_GPU_TILES` | `0` (`auto`) | Source-atom tile count (`0` selects automatically) |
+| `MSSPEC_SWEEP_GPU_FAST_CHECK` | `1` | Zero-atomic FP64 residual check trigger when `CONVERGE=1` |
 
 ## Verification
 
-Run the standalone algebraic checks with NumPy/SciPy:
+Run the standalone algebraic checks with:
 
 ```bash
 python3 scripts/check_paths.py
@@ -75,12 +117,18 @@ python3 scripts/check_sor_identities.py
 python3 scripts/check_wutong_claim.py
 ```
 
-## Author & Acknowledgements
+Additional drivers in `scripts/` reproduce the fixed-order checks (`run_fixed_order_check.py`), experimental Sb/Ag(111) comparison (`run_exp_sbag111.py`), and spectral-radius figure (`fig_c10.py`). Scripts referencing external digitized experimental data accept paths via environment variables or local placement.
 
-- **Author:** Mohammed Benaissa — Abou Bekr Belkaid University of Tlemcen, Tlemcen, Algeria  
-  Email: `med.benaissa.dz@gmail.com` · ORCID: [0000-0003-4727-3658](https://orcid.org/0000-0003-4727-3658)
-- **Acknowledgements:** Didier Sébilleau for inspiring this research, useful discussions, and providing the MsSpec codebase. Development and optimization were assisted through the Google Antigravity for Science program (Google DeepMind).
+## Acknowledgements
+
+This work builds on the MsSpec package provided by Didier Sébilleau. Code development and optimization were assisted using Google Antigravity for Science (Google DeepMind).
+
+## Citation
+
+If you use this software in published work, please cite it using [`CITATION.cff`](CITATION.cff) together with the MsSpec reference:
+
+- D. Sébilleau, C. R. Natoli, G. M. Gavaza, H. Zhao, F. Da Pieve, and K. Hatada, *Computer Physics Communications* **182**, 2567–2579 (2011).
 
 ## License
 
-Distributed under the **GNU General Public License v3.0 (GPLv3)**. See [LICENSE](LICENSE).
+Distributed under the GNU General Public License v3.0 (`GPL-3.0-or-later`). See [`LICENSE`](LICENSE).

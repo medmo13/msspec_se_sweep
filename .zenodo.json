@@ -1,0 +1,22 @@
+{
+  "title": "msspec_se_sweep: Matrix-Free Forward-Backward Multiple-Scattering Series for MsSpec",
+  "description": "Complete buildable MsSpec codebase integrating the matrix-free forward-backward regrouped multiple-scattering series (K = K_f + K_b) with radial outward atom ordering, distinct-bond caching, OpenMP CPU execution, and mixed-precision CUDA acceleration for photoelectron diffraction.",
+  "license": "GPL-3.0-or-later",
+  "upload_type": "software",
+  "creators": [
+    {
+      "name": "Benaissa, Mohammed",
+      "orcid": "0000-0003-4727-3658",
+      "affiliation": "Abou Bekr Belkaid University of Tlemcen, Tlemcen, Algeria"
+    }
+  ],
+  "keywords": [
+    "MsSpec",
+    "photoelectron diffraction",
+    "multiple scattering",
+    "forward-backward series",
+    "Watson series",
+    "OpenMP",
+    "CUDA"
+  ]
+}

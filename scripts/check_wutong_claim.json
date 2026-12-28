@@ -1,0 +1,14 @@
+{
+ "rhoK": 1.3,
+ "w_min": 0.05,
+ "w_max": 1.0,
+ "block": 4,
+ "atoms2": {
+  "nfail": 138,
+  "ntest": 200
+ },
+ "atoms6": {
+  "nfail": 74,
+  "ntest": 100
+ }
+}
