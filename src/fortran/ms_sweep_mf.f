@@ -1,0 +1,2261 @@
+      MODULE MS_SWEEP_MOD
+C     Target-atom restriction for the streamed action (sweep series).
+C     SW_LO=0 and no mask: all atoms.  SW_LO>=1: atoms SW_LO..SW_HI.
+C     SW_MASK allocated: only atoms with SW_MASK(atom)=1.
+      INTEGER :: SW_LO=0,SW_HI=0
+      INTEGER, ALLOCATABLE :: SW_MASK(:),SW_SRCMASK(:)
+C     Default: a sweep runs exactly ORDER steps (SW_NIT=ORDER) and only
+C     reports the final max relative residual SW_RES.  SW_CONVERGE=1
+C     instead keeps sweeping (residual checked from ORDER on) until the
+C     residual is below SW_RTOL or SW_MAXORD orders are done, and returns
+C     INFO=7 when it is not.  SW_CONV=1 when SW_RES is at or below SW_RTOL.
+C     The sweep result is always returned (no fallback).
+      REAL*8 :: SW_RTOL=0.D0,SW_RES=0.D0
+      INTEGER :: SW_CONVERGE=0,SW_NIT=0,SW_CONV=0
+      INTEGER :: SW_MAXORD=0,SW_USED=0
+      REAL*8 :: SW_RESMIN=0.D0
+      END MODULE MS_SWEEP_MOD
+C
+C=======================================================================
+      MODULE MS_BOND_CACHE_MOD
+C     Distinct-bond Wigner-D and radial-shell axial translation cache.
+C     Exact FP64 parity with MS_AXIAL_PAIR_FAST; energy-dependent TL(l)
+C     remains live on every operator action.
+      IMPLICIT NONE
+      LOGICAL :: BC_VALID=.FALSE.,BC_SKIPPED=.FALSE.
+      LOGICAL :: BC_BUILD_ONLY=.FALSE.,BC_LOCKED=.FALSE.
+      INTEGER :: BC_JE=-1,BC_NAT=-1,BC_LMAX=-1
+      INTEGER :: BC_NBOND=0,BC_NSHELL=0,BC_NPACK=0
+      COMPLEX*16 :: BC_VK=(0.D0,0.D0)
+      INTEGER, ALLOCATABLE :: BC_PACK_OFF(:)
+      INTEGER, ALLOCATABLE :: BC_PAIR_BOND(:,:)
+      INTEGER, ALLOCATABLE :: BC_BOND_SHELL(:)
+      REAL*8, ALLOCATABLE :: BC_COORD(:,:)
+      COMPLEX*16, ALLOCATABLE :: BC_DL(:,:)
+      COMPLEX*16, ALLOCATABLE :: BC_AX(:,:,:,:)
+      END MODULE MS_BOND_CACHE_MOD
+C
+C=======================================================================
+
+      SUBROUTINE MS_SWEEP_MF(JE,N,NRHS,B,LDB,ORDER,OMEGA,CHUNK,
+     1                       VERBOSE,INFO)
+C
+C   Matrix-free block SOR series for (I-G0T) X = B.  No dense matrix is
+C     stored: each step applies the streamed operator (see
+C     MS_MATRIX_ACTION_BLOCK) to a chunk of target atoms only, using the
+C     latest X, then updates those atoms.  CHUNK=1 is exactly block
+C     Gauss-Seidel (OMEGA=1); larger chunks update CHUNK atoms together
+C     (Jacobi inside the chunk) and give the action more parallel work.
+C     LDB must equal LINMAX*NATCLU_M.  B is overwritten by X.
+C     Enabled by MSSPEC_TEST_SWEEP_SERIES=2.
+C
+      USE DIM_MOD
+      USE COOR_MOD
+      USE INIT_L_MOD
+      USE TRANS_MOD
+      USE MS_SWEEP_MOD
+      USE MS_BOND_CACHE_MOD
+      USE ISO_C_BINDING
+C
+      INTERFACE
+        INTEGER(C_INT) FUNCTION MS_SWEEP_GPU_IS_BUILT()
+     1    BIND(C,NAME='ms_sweep_gpu_is_built')
+          USE ISO_C_BINDING
+        END FUNCTION MS_SWEEP_GPU_IS_BUILT
+        INTEGER(C_INT) FUNCTION MS_SWEEP_GPU_SOLVE(
+     1    JE,N,NRHS,LDB,NAT,NPROT,LMAXMAX,QMAX,NBOND,NSHELL,NPACK,
+     2    ORDMIN,MAXORD,CONVERG,VERB,RTOL,OMEGA,
+     3    PACK_OFF,PAIR_BOND,BOND_SHELL,AT_TYPE,AT_BASE,AT_Q,AT_LMAX,
+     4    DL,AX,TL_PACK,B,OUT_ORD,OUT_RES,OUT_CONV,OUT_INFO,
+     5    SWEEP_ORD,NGRP,GRP_PTR)
+     6    BIND(C,NAME='ms_sweep_gpu_solve')
+          USE ISO_C_BINDING
+          INTEGER(C_INT), VALUE :: JE,N,NRHS,LDB,NAT,NPROT
+          INTEGER(C_INT), VALUE :: LMAXMAX,QMAX,NBOND,NSHELL,NPACK
+          INTEGER(C_INT), VALUE :: ORDMIN,MAXORD,CONVERG,VERB,NGRP
+          REAL(C_DOUBLE), VALUE :: RTOL,OMEGA
+          INTEGER(C_INT), INTENT(IN) :: PACK_OFF(*),PAIR_BOND(*)
+          INTEGER(C_INT), INTENT(IN) :: BOND_SHELL(*)
+          INTEGER(C_INT), INTENT(IN) :: AT_TYPE(*),AT_BASE(*)
+          INTEGER(C_INT), INTENT(IN) :: AT_Q(*),AT_LMAX(*)
+          COMPLEX(C_DOUBLE_COMPLEX), INTENT(IN) :: DL(*),AX(*)
+          COMPLEX(C_DOUBLE_COMPLEX), INTENT(IN) :: TL_PACK(*)
+          COMPLEX(C_DOUBLE_COMPLEX), INTENT(INOUT) :: B(*)
+          INTEGER(C_INT), INTENT(OUT) :: OUT_ORD,OUT_CONV,OUT_INFO
+          REAL(C_DOUBLE), INTENT(OUT) :: OUT_RES
+          INTEGER(C_INT), INTENT(IN) :: SWEEP_ORD(*),GRP_PTR(*)
+        END FUNCTION MS_SWEEP_GPU_SOLVE
+      END INTERFACE
+C
+      INTEGER JE,N,NRHS,LDB,ORDER,CHUNK,VERBOSE,INFO
+      REAL*8 OMEGA
+      COMPLEX*16 B(LDB,*)
+C
+      COMPLEX*16, ALLOCATABLE :: X(:,:),Y(:,:),TL_PACK(:,:)
+      INTEGER, ALLOCATABLE :: IOFF(:),ISIZE(:),IORD(:),ATYP(:),ANUM(:)
+      INTEGER, ALLOCATABLE :: AT_TYPE(:),AT_BASE(:),AT_Q(:),AT_LMAX(:)
+      INTEGER(C_INT), ALLOCATABLE :: IORD0(:),SH_PTR0(:)
+      REAL*8, ALLOCATABLE :: RABS(:)
+      INTEGER NAT,JT,JN,LMJ,IT,IA,IA1,I0,I1,IR,IC2,NCH,LMAXMAX,QMAX
+      INTEGER USE_GPU,GLEN,GSTAT,LT,ORD_MODE,K,J,KEY_I,NSG,SG,SG0,SG1
+      INTEGER(C_INT) :: G_RC,G_ORD,G_CONV,G_INFO
+      REAL(C_DOUBLE) :: G_RES
+      CHARACTER*32 GSTR
+      REAL*8 RES,RESB,RN,BN,XI,YI,ZI,DX,DY,DZ,TMPD,SH_TOL,SH_R0
+C
+      INFO=0
+      NCH=MAX(1,CHUNK)
+      NAT=0
+      LMAXMAX=0
+      DO JT=1,N_PROT
+        NAT=NAT+NATYP(JT)
+        LMAXMAX=MAX(LMAXMAX,LMAX(JT,JE))
+      ENDDO
+      QMAX=(LMAXMAX+1)*(LMAXMAX+1)
+      ALLOCATE(IOFF(NAT),ISIZE(NAT),IORD(NAT),IORD0(NAT))
+      ALLOCATE(SH_PTR0(NAT+1),ATYP(NAT),ANUM(NAT),RABS(NAT))
+      IA=0
+      I0=0
+      DO JT=1,N_PROT
+        LMJ=LMAX(JT,JE)
+        DO JN=1,NATYP(JT)
+          IA=IA+1
+          ATYP(IA)=JT
+          ANUM(IA)=JN
+          IORD(IA)=IA
+          ISIZE(IA)=(LMJ+1)*(LMJ+1)
+          IOFF(IA)=I0
+          I0=I0+ISIZE(IA)
+        ENDDO
+      ENDDO
+      IF(I0.NE.N) THEN
+        INFO=-1
+        DEALLOCATE(IOFF,ISIZE,IORD,IORD0,SH_PTR0,ATYP,ANUM,RABS)
+        RETURN
+      ENDIF
+      ORD_MODE=0
+      SH_TOL=0.05D0
+      GSTR='file'
+      CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_SWEEP_ORDERING',GSTR,
+     1     LENGTH=GLEN,STATUS=GSTAT)
+      IF(GSTAT.EQ.0.AND.GLEN.GE.7) THEN
+        IF(GSTR(1:7).EQ.'outward') ORD_MODE=1
+      ENDIF
+      IF(GSTAT.EQ.0.AND.GLEN.GE.5) THEN
+        IF(GSTR(1:5).EQ.'shell') ORD_MODE=2
+      ENDIF
+      IF(ORD_MODE.EQ.2) THEN
+        GSTR=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_SWEEP_SHELL_TOL',GSTR,
+     1       LENGTH=GLEN,STATUS=GSTAT)
+        IF(GSTAT.EQ.0.AND.GLEN.GT.0) THEN
+          READ(GSTR,*,IOSTAT=GSTAT) SH_TOL
+          IF(GSTAT.NE.0.OR.SH_TOL.LT.0.D0) SH_TOL=0.05D0
+        ENDIF
+      ENDIF
+      NSG=0
+      IF(ORD_MODE.GE.1) THEN
+        XI=DBLE(SYM_AT(1,NCORR(1,1)))
+        YI=DBLE(SYM_AT(2,NCORR(1,1)))
+        ZI=DBLE(SYM_AT(3,NCORR(1,1)))
+        DO IA=1,NAT
+          DX=DBLE(SYM_AT(1,NCORR(ANUM(IA),ATYP(IA))))-XI
+          DY=DBLE(SYM_AT(2,NCORR(ANUM(IA),ATYP(IA))))-YI
+          DZ=DBLE(SYM_AT(3,NCORR(ANUM(IA),ATYP(IA))))-ZI
+          RABS(IA)=DSQRT(DX*DX+DY*DY+DZ*DZ)
+        ENDDO
+        RABS(1)=-1.D0
+        DO IA=2,NAT
+          J=IA
+          TMPD=RABS(IORD(IA))
+          KEY_I=IORD(IA)
+          DO WHILE(J.GT.1)
+            IF(RABS(IORD(J-1)).LE.TMPD) EXIT
+            IORD(J)=IORD(J-1)
+            J=J-1
+          ENDDO
+          IORD(J)=KEY_I
+        ENDDO
+        IF(ORD_MODE.EQ.2) THEN
+          NSG=1
+          SH_PTR0(1)=0_C_INT
+          SH_R0=RABS(IORD(1))
+          DO IA=2,NAT
+            IF((RABS(IORD(IA))-SH_R0).GT.SH_TOL) THEN
+              SH_PTR0(NSG+1)=INT(IA-1,C_INT)
+              NSG=NSG+1
+              SH_R0=RABS(IORD(IA))
+            ENDIF
+          ENDDO
+          SH_PTR0(NSG+1)=INT(NAT,C_INT)
+          WRITE(6,*) 'MSSPEC_SWEEP_ORDERING = shell ngrp,tol =',
+     1               NSG,SH_TOL
+        ELSE
+          SH_PTR0(1)=0_C_INT
+          SH_PTR0(2)=INT(NAT,C_INT)
+          WRITE(6,*) 'MSSPEC_SWEEP_ORDERING = outward'
+        ENDIF
+      ELSE
+        SH_PTR0(1)=0_C_INT
+        SH_PTR0(2)=INT(NAT,C_INT)
+        WRITE(6,*) 'MSSPEC_SWEEP_ORDERING = file'
+      ENDIF
+      DO IA=1,NAT
+        IORD0(IA)=INT(IORD(IA)-1,C_INT)
+      ENDDO
+      WRITE(6,*) 'MSSPEC_SWEEP_MF unknowns,atoms,rhs =',N,NAT,NRHS
+C
+C     Optional FP64 CUDA execution of the cached block-SOR sweep.
+      USE_GPU=0
+      GSTR='0'
+      CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_SWEEP_GPU',GSTR,
+     1     LENGTH=GLEN,STATUS=GSTAT)
+      IF(GSTAT.EQ.0.AND.GLEN.GT.0) THEN
+        IF(GSTR(1:1).EQ.'1') USE_GPU=1
+      ENDIF
+      IF((USE_GPU.EQ.1).AND.(MS_SWEEP_GPU_IS_BUILT().EQ.1)) THEN
+        ALLOCATE(X(LDB,1),Y(LDB,1))
+        X=(0.D0,0.D0)
+        Y=(0.D0,0.D0)
+        BC_BUILD_ONLY=.TRUE.
+        CALL MS_MATRIX_ACTION_BLOCK(JE,N,1,X,Y)
+        BC_BUILD_ONLY=.FALSE.
+        DEALLOCATE(X,Y)
+        IF(BC_VALID.AND.(.NOT.BC_SKIPPED)) THEN
+          ALLOCATE(AT_TYPE(NAT),AT_BASE(NAT),AT_Q(NAT),AT_LMAX(NAT))
+          ALLOCATE(TL_PACK(0:LMAXMAX,N_PROT))
+          IA=0
+          DO JT=1,N_PROT
+            LMJ=LMAX(JT,JE)
+            DO LT=0,LMAXMAX
+              IF(LT.LE.LMJ) THEN
+                TL_PACK(LT,JT)=DCMPLX(TL(LT,1,JT,JE))
+              ELSE
+                TL_PACK(LT,JT)=(0.D0,0.D0)
+              ENDIF
+            ENDDO
+            DO JN=1,NATYP(JT)
+              IA=IA+1
+              AT_TYPE(IA)=JT
+              AT_BASE(IA)=IOFF(IA)
+              AT_Q(IA)=ISIZE(IA)
+              AT_LMAX(IA)=LMJ
+            ENDDO
+          ENDDO
+          G_RC=MS_SWEEP_GPU_SOLVE(
+     1      INT(JE,C_INT),INT(N,C_INT),INT(NRHS,C_INT),INT(LDB,C_INT),
+     2      INT(NAT,C_INT),INT(N_PROT,C_INT),INT(LMAXMAX,C_INT),
+     3      INT(QMAX,C_INT),INT(BC_NBOND,C_INT),INT(BC_NSHELL,C_INT),
+     4      INT(BC_NPACK,C_INT),INT(ORDER,C_INT),INT(SW_MAXORD,C_INT),
+     5      INT(SW_CONVERGE,C_INT),INT(VERBOSE,C_INT),
+     6      REAL(SW_RTOL,C_DOUBLE),REAL(OMEGA,C_DOUBLE),
+     7      BC_PACK_OFF,BC_PAIR_BOND,BC_BOND_SHELL,
+     8      AT_TYPE,AT_BASE,AT_Q,AT_LMAX,
+     9      BC_DL,BC_AX,TL_PACK,B,G_ORD,G_RES,G_CONV,G_INFO,
+     A      IORD0,INT(NSG,C_INT),SH_PTR0)
+          DEALLOCATE(AT_TYPE,AT_BASE,AT_Q,AT_LMAX,TL_PACK)
+          IF(G_RC.EQ.0) THEN
+            SW_USED=INT(G_ORD)
+            SW_RES=DBLE(G_RES)
+            SW_CONV=INT(G_CONV)
+            INFO=INT(G_INFO)
+            DEALLOCATE(IOFF,ISIZE,IORD,IORD0,SH_PTR0,ATYP,ANUM,RABS)
+            RETURN
+          ENDIF
+        ENDIF
+      ENDIF
+      ALLOCATE(X(LDB,NRHS),Y(LDB,NRHS))
+      X=(0.D0,0.D0)
+      Y=(0.D0,0.D0)
+C     Build bond cache and persistent metadata once before sweep loop.
+      BC_BUILD_ONLY=.TRUE.
+      CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+      BC_BUILD_ONLY=.FALSE.
+      BC_LOCKED=(BC_VALID.AND.(.NOT.BC_SKIPPED))
+      IF(((NCH.GT.1).AND.(ORD_MODE.EQ.1)).OR.(ORD_MODE.EQ.2)) THEN
+        IF(ALLOCATED(SW_MASK)) DEALLOCATE(SW_MASK)
+        ALLOCATE(SW_MASK(NAT))
+        SW_MASK=0
+      ENDIF
+      SW_RESMIN=0.D0
+      SW_NIT=ORDER
+      IF(SW_CONVERGE.EQ.1) SW_NIT=MAX(ORDER,SW_MAXORD)
+      DO IT=1,SW_NIT
+        IF(ORD_MODE.EQ.2) THEN
+          DO SG=1,NSG
+            SG0=INT(SH_PTR0(SG))+1
+            SG1=INT(SH_PTR0(SG+1))
+            SW_LO=0
+            SW_HI=0
+            DO J=SG0,SG1
+              SW_MASK(IORD(J))=1
+            ENDDO
+            CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+            DO J=SG0,SG1
+              IA=IORD(J)
+              I0=IOFF(IA)+1
+              I1=IOFF(IA)+ISIZE(IA)
+              X(I0:I1,1:NRHS)=X(I0:I1,1:NRHS)
+     1                        +OMEGA*(B(I0:I1,1:NRHS)-Y(I0:I1,1:NRHS))
+              SW_MASK(IA)=0
+            ENDDO
+          ENDDO
+        ELSE
+        DO K=1,NAT,NCH
+          IA1=MIN(K+NCH-1,NAT)
+          IF(NCH.EQ.1) THEN
+            IA=IORD(K)
+            SW_LO=IA
+            SW_HI=IA
+            CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+            I0=IOFF(IA)+1
+            I1=IOFF(IA)+ISIZE(IA)
+            X(I0:I1,1:NRHS)=X(I0:I1,1:NRHS)
+     1                      +OMEGA*(B(I0:I1,1:NRHS)-Y(I0:I1,1:NRHS))
+          ELSEIF(ORD_MODE.EQ.0) THEN
+            SW_LO=K
+            SW_HI=IA1
+            CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+            I0=IOFF(K)+1
+            I1=IOFF(IA1)+ISIZE(IA1)
+            X(I0:I1,1:NRHS)=X(I0:I1,1:NRHS)
+     1                      +OMEGA*(B(I0:I1,1:NRHS)-Y(I0:I1,1:NRHS))
+          ELSE
+            SW_LO=0
+            SW_HI=0
+            DO J=K,IA1
+              SW_MASK(IORD(J))=1
+            ENDDO
+            CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+            DO J=K,IA1
+              IA=IORD(J)
+              I0=IOFF(IA)+1
+              I1=IOFF(IA)+ISIZE(IA)
+              X(I0:I1,1:NRHS)=X(I0:I1,1:NRHS)
+     1                        +OMEGA*(B(I0:I1,1:NRHS)-Y(I0:I1,1:NRHS))
+              SW_MASK(IA)=0
+            ENDDO
+          ENDIF
+        ENDDO
+        ENDIF
+        IF(ALLOCATED(SW_MASK)) DEALLOCATE(SW_MASK)
+        SW_LO=0
+        SW_HI=0
+        IF((VERBOSE.EQ.1).OR.(IT.EQ.SW_NIT).OR.
+     1     ((SW_CONVERGE.EQ.1).AND.(IT.GE.ORDER))) THEN
+          CALL MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+          IF((((NCH.GT.1).AND.(ORD_MODE.EQ.1)).OR.(ORD_MODE.EQ.2)).AND.
+     1       (IT.LT.SW_NIT)) THEN
+            ALLOCATE(SW_MASK(NAT))
+            SW_MASK=0
+          ENDIF
+          RES=0.D0
+          DO IC2=1,NRHS
+            RN=0.D0
+            BN=0.D0
+            DO IR=1,N
+              RN=RN+ABS(B(IR,IC2)-Y(IR,IC2))**2
+              BN=BN+ABS(B(IR,IC2))**2
+            ENDDO
+            IF(BN.GT.0.D0) THEN
+              RESB=DSQRT(RN/BN)
+              IF(RESB.GT.RES) RES=RESB
+              IF(RESB.NE.RESB) RES=HUGE(RES)
+            ENDIF
+          ENDDO
+          SW_RES=RES
+          WRITE(6,*) 'MSSPEC_SWEEP_MF order,omega,max rel residual =',
+     1               IT,OMEGA,RES
+          SW_USED=IT
+          IF((SW_CONVERGE.EQ.1).AND.(SW_RTOL.GT.0.D0).AND.
+     1       (IT.GE.ORDER).AND.(RES.LE.SW_RTOL)) EXIT
+C         Converge mode only: stop early on clear divergence (reported,
+C         not hidden): residual not finite, or 1000 times above its
+C         smallest value.
+          IF((SW_CONVERGE.EQ.1).AND.((RES.NE.RES).OR.
+     1       ((SW_RESMIN.GT.0.D0).AND.(RES.GT.1.D3*SW_RESMIN)))) THEN
+            WRITE(6,*) 'MSSPEC_SWEEP_DIVERGED order,res,min res =',
+     1                 IT,RES,SW_RESMIN
+            EXIT
+          ENDIF
+          IF((SW_RESMIN.LE.0.D0).OR.(RES.LT.SW_RESMIN)) SW_RESMIN=RES
+        ENDIF
+      ENDDO
+      BC_LOCKED=.FALSE.
+      IF(ALLOCATED(SW_MASK)) DEALLOCATE(SW_MASK)
+      SW_CONV=0
+      IF((SW_RES.LE.SW_RTOL).AND.(SW_RES.EQ.SW_RES)) SW_CONV=1
+      IF((SW_CONVERGE.EQ.1).AND.(SW_RTOL.GT.0.D0).AND.
+     1   (SW_CONV.EQ.0)) INFO=7
+      WRITE(6,*) 'MSSPEC_SWEEP_STATUS je,converged,orders,res,omega =',
+     1           JE,SW_CONV,SW_USED,SW_RES,OMEGA
+      B(1:N,1:NRHS)=X(1:N,1:NRHS)
+      DEALLOCATE(X,Y,IOFF,ISIZE,IORD,IORD0,SH_PTR0,ATYP,ANUM,RABS)
+      RETURN
+      END
+C
+C=======================================================================
+
+      SUBROUTINE MS_MATRIX_ACTION_BLOCK(JE,N,NRHS,X,Y)
+C
+C   Apply one streamed interaction assembly to several source vectors.
+C   Geometry is evaluated once per ordered atom pair. The real Gaunt table
+C   is reused while the maximum angular momentum remains unchanged.
+C
+      USE DIM_MOD
+      USE COOR_MOD
+      USE INIT_L_MOD
+      USE TRANS_MOD
+      USE MS_SWEEP_MOD
+      USE MS_BOND_CACHE_MOD
+      INTEGER JE,N,NRHS,JTYP,JNUM,JATL,KTYP,KNUM,KATL,LMJ,LMK
+      INTEGER LJ,LK,MJ,MK,L_MIN,L_MAX,L,JLIN,KLIN,IBESS,M,IRHS
+      INTEGER PROFILE,CLOCK0,CLOCK1,CLOCK_RATE,IPROFLEN,IPROFSTAT
+      INTEGER NATOMS,QJ,QK,QSUM,QSELF,NGEOM,NGAUNTCALL
+      INTEGER LMAXMAX,QMAX,NGCACHE,JLOC,KLOC,JBASE,KBASE
+      INTEGER NGEOMNEW,NGAUNTNEW,ICH
+      INTEGER SHELL_OPT,SHELLOPT_STATUS,SHELLOPT_LEN
+      INTEGER NTHREAD,THREADREQ,THREADLEN,THREADSTAT,IOS
+      INTEGER JATOM,KATOM
+      INTEGER ILO,IHI,IROW0,IROW1
+      LOGICAL USEMASK,USESRCMASK
+      INTEGER OMP_GET_MAX_THREADS
+      INTEGER PAIRQ,PAIRL,PAIRLM,PAIRLOC
+      INTEGER*8 CACHEBYTES,CACHELIMIT
+      COMPLEX*16 X(LINMAX*NATCLU_M,NRHS)
+      COMPLEX*16 Y(LINMAX*NATCLU_M,NRHS)
+      COMPLEX*16 HL1(0:2*NL_M),SUM_L,IC,EXPKJ,TLK
+      COMPLEX*16 YLM(0:2*NL_M,-2*NL_M:2*NL_M)
+      REAL*8 PI,ATTKJ,XJ,YJ,ZJ,XKJ,YKJ,ZKJ,RKJ,ZDKJ,KRKJ
+      REAL*8 ACTION_SEC
+      LOGICAL CACHE_OK
+      LOGICAL CACHE_ENABLED
+      LOGICAL CACHE_SINGLE
+      CHARACTER*1 CACHEVAL
+      CHARACTER*1 CACHEPRECVAL
+      CHARACTER*1 SHELLOPT_ENV
+      INTEGER CACHELEN,CACHESTAT
+      LOGICAL AXIAL_ENABLED
+      INTEGER FAST_ACT,MP_FAR,LTAPER,LTAPER_MIN,NACT_K,KONLY
+      INTEGER TID,NTHR_USE,PAIR_MP,L_EFF,LMS_E,LMT_E
+      REAL*8 MP_RCUT,LTAPER_R1,RKJ_D
+      INTEGER, SAVE :: ENV_INIT=0,ENV_FAST=0,ENV_MP=0,ENV_LT=0
+      INTEGER, SAVE :: ENV_LTMIN=2,ENV_PROF=0,ENV_THREQ=1
+      INTEGER, SAVE :: ENV_AXCHK=0,ENV_AXVAR=1,ENV_SHOPT=1
+      INTEGER, SAVE :: ENV_BC=1,ENV_BCMB=256
+      LOGICAL, SAVE :: ENV_CACHE=.FALSE.,ENV_CSNGL=.FALSE.
+      LOGICAL, SAVE :: ENV_AXIAL=.TRUE.
+      REAL*8, SAVE :: ENV_MPRC=0.D0,ENV_LTR1=4.D0
+      REAL*8, ALLOCATABLE, SAVE :: FACT_TAB(:)
+      INTEGER, SAVE :: FACT_MAX=-1
+      LOGICAL :: BC_USE,BC_KEY_OK
+      INTEGER :: BC_HTSZ,BC_MAXP,BC_MAXS,BC_NB,BC_NS,BC_NP
+      INTEGER :: BC_IB,BC_IS,BC_H,BC_IDX,BC_S,BC_U,BC_IOS
+      INTEGER :: BC_M1,BC_M2,BC_K,BC_KMIN,BC_KMAX,BC_ISGN,BC_L
+      INTEGER :: BC_LS,BC_LT,BC_MS,BC_MT,BC_JS,BC_KT,BC_JOF,BC_KOF
+      INTEGER*8 :: BC_IX,BC_IY,BC_IZ,BC_IR,BC_H8,BC_BYTES,BC_LIM
+      REAL*8 :: BC_DX,BC_DY,BC_DZ,BC_R,BC_TH,BC_PH,BC_CB,BC_SB
+      REAL*8 :: BC_PREF,BC_SUMK,BC_SGN,BC_KR,BC_ATT,BC_CATT,BC_IS4P
+      REAL*8 :: BC_SQ2L1(0:2*NL_M),BC_MIB
+      COMPLEX*16 :: BC_EPH,BC_COEF,BC_ICP(0:3)
+      INTEGER, ALLOCATABLE :: BC_HEAD(:),BC_NEXT(:),BC_BSHT(:)
+      INTEGER, ALLOCATABLE :: BC_SHHEAD(:),BC_SHNEXT(:)
+      REAL*8, ALLOCATABLE :: BC_BDX(:),BC_BDY(:),BC_BDZ(:),BC_SHRL(:)
+      REAL*8, ALLOCATABLE :: BC_RLM(:,:,:)
+      COMPLEX*16, ALLOCATABLE :: BC_ZPH(:),BC_HL(:)
+      COMPLEX*16, ALLOCATABLE :: BC_DL_B(:),BC_AX_S(:,:,:)
+      COMPLEX*16, ALLOCATABLE, SAVE :: YTHR_SAV(:,:,:),XS_SAV(:,:,:)
+      COMPLEX*16, ALLOCATABLE, SAVE :: YT_SAV(:,:,:)
+      COMPLEX*16, ALLOCATABLE :: YTHR(:,:,:),XS_LOC(:,:),YT_LOC(:,:)
+      REAL*8, ALLOCATABLE :: RLM_LOC(:,:,:)
+      COMPLEX*16, ALLOCATABLE :: ZPH_LOC(:),DL_LOC(:,:,:)
+      INTEGER, SAVE :: SAV_NAT=0,SAV_JE=-1,SAV_LM=-1
+      INTEGER, SAVE :: SAV_Q=0,SAV_NR=0,SAV_NT=0
+      INTEGER OMP_GET_THREAD_NUM
+      EXTERNAL OMP_GET_THREAD_NUM
+      INTEGER AXCHECK,AXVARC,CHKLEN0,CHKSTAT0,AXVLEN0,AXVSTAT0
+      CHARACTER*1 CHKVAL0
+      CHARACTER*8 AXVSTR0
+      COMMON /MSAXENV/ AXCHECK,AXVARC
+      CHARACTER*1 AXIALVAL
+      INTEGER AXIALLEN,AXIALSTAT
+      INTEGER CACHEPRECLEN,CACHEPRECSTAT
+      INTEGER, SAVE :: OLDJE=-1,OLDNATOMS=-1,OLDLMAX=-1
+      INTEGER, ALLOCATABLE, SAVE :: OLDTYPE(:),OLDNUM(:),OLDLM(:)
+      REAL*8, ALLOCATABLE, SAVE :: OLDCOORD(:,:)
+      COMPLEX*16, SAVE :: OLDVK=DCMPLX(0.D0,0.D0)
+      LOGICAL, SAVE :: GEOMVALID=.FALSE.
+      COMPLEX*16, ALLOCATABLE, SAVE :: PAIRY(:,:,:),PAIRH(:,:,:)
+      COMPLEX, ALLOCATABLE, SAVE :: PAIRY_SP(:,:,:),PAIRH_SP(:,:,:)
+      REAL*8, ALLOCATABLE, SAVE :: PAIRA(:,:)
+      CHARACTER*1 PROFVAL
+      CHARACTER*32 THREADVAL
+      INTEGER, ALLOCATABLE :: LCH(:),MCH(:)
+      INTEGER, ALLOCATABLE, SAVE :: ATOM_TYPE(:),ATOM_NUM(:)
+      INTEGER, ALLOCATABLE, SAVE :: ATOM_BASE(:),ATOM_Q(:),ATOM_LMAX(:)
+      REAL*8, ALLOCATABLE, SAVE :: GNTAB(:,:,:)
+      REAL*8, ALLOCATABLE :: GNTWORK(:)
+      EXTERNAL OMP_GET_MAX_THREADS
+      INTEGER, SAVE :: GNTAB_LMAX=-1
+      DATA PI /3.1415926535898D0/
+C
+      CHARACTER*32 FASTSTR
+      INTEGER FASTLEN,FASTSTAT
+      IF(ENV_INIT.EQ.0) THEN
+        ENV_INIT=1
+        FASTSTR='0'
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_FAST_ACTION',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          IF(FASTSTR(1:1).EQ.'1') ENV_FAST=1
+        ENDIF
+        FASTSTR='0'
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_MP_FAR',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          IF(FASTSTR(1:1).EQ.'1') ENV_MP=1
+        ENDIF
+        FASTSTR=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_MP_RCUT',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          READ(FASTSTR,*,IOSTAT=FASTSTAT) ENV_MPRC
+          IF(FASTSTAT.NE.0) ENV_MPRC=0.D0
+        ENDIF
+        FASTSTR='0'
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_LTAPER',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          IF(FASTSTR(1:1).EQ.'1') ENV_LT=1
+        ENDIF
+        FASTSTR=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_LTAPER_R1',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          READ(FASTSTR,*,IOSTAT=FASTSTAT) ENV_LTR1
+          IF(FASTSTAT.NE.0) ENV_LTR1=4.D0
+        ENDIF
+        FASTSTR=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_CPEB_LTAPER_MIN',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          READ(FASTSTR,*,IOSTAT=FASTSTAT) ENV_LTMIN
+          IF(FASTSTAT.NE.0) ENV_LTMIN=2
+        ENDIF
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_ACTION_PROFILE',
+     1       PROFVAL,LENGTH=IPROFLEN,STATUS=IPROFSTAT)
+        IF(IPROFSTAT.EQ.0.AND.IPROFLEN.GT.0) THEN
+          IF(PROFVAL(1:1).EQ.'1') ENV_PROF=1
+        ENDIF
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_ACTION_THREADS',
+     1       THREADVAL,LENGTH=THREADLEN,STATUS=THREADSTAT)
+        IF(THREADSTAT.EQ.0.AND.THREADLEN.GT.0) THEN
+          READ(THREADVAL,*,IOSTAT=IOS) ENV_THREQ
+          IF(IOS.NE.0) ENV_THREQ=1
+        ENDIF
+        CACHEPRECVAL='0'
+        CALL GET_ENVIRONMENT_VARIABLE(
+     1       'MSSPEC_TREE_CACHE_SINGLE_PRECISION',CACHEPRECVAL,
+     2       LENGTH=CACHEPRECLEN,STATUS=CACHEPRECSTAT)
+        IF(CACHEPRECSTAT.EQ.0.AND.CACHEPRECLEN.GT.0) THEN
+          IF(CACHEPRECVAL(1:1).EQ.'1') ENV_CSNGL=.TRUE.
+        ENDIF
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_GEOMETRY_CACHE',
+     1       CACHEVAL,LENGTH=CACHELEN,STATUS=CACHESTAT)
+        IF(CACHESTAT.EQ.0.AND.CACHELEN.GT.0) THEN
+          IF(CACHEVAL(1:1).EQ.'1') ENV_CACHE=.TRUE.
+        ENDIF
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_AXIAL_TRANSLATION',
+     1       AXIALVAL,LENGTH=AXIALLEN,STATUS=AXIALSTAT)
+        IF(AXIALSTAT.EQ.0.AND.AXIALLEN.GT.0) THEN
+          IF(AXIALVAL(1:1).EQ.'0') ENV_AXIAL=.FALSE.
+        ENDIF
+        CHKVAL0='0'
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_AXIAL_VALIDATE',
+     1       CHKVAL0,LENGTH=CHKLEN0,STATUS=CHKSTAT0)
+        IF(CHKSTAT0.EQ.0.AND.CHKLEN0.GT.0) THEN
+          IF(CHKVAL0(1:1).EQ.'1') ENV_AXCHK=1
+        ENDIF
+        AXVSTR0=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_TREE_AXIAL_VARIANT',
+     1       AXVSTR0,LENGTH=AXVLEN0,STATUS=AXVSTAT0)
+        IF(AXVSTAT0.EQ.0.AND.AXVLEN0.GT.0) THEN
+          READ(AXVSTR0,*,IOSTAT=AXVSTAT0) ENV_AXVAR
+          IF(AXVSTAT0.NE.0) ENV_AXVAR=1
+        ENDIF
+        ENV_AXVAR=MAX(0,MIN(3,ENV_AXVAR))
+        SHELLOPT_ENV='0'
+        CALL GET_ENVIRONMENT_VARIABLE(
+     1       'MSSPEC_TREE_AXIAL_FULL_LOOP_REFERENCE',SHELLOPT_ENV,
+     2       LENGTH=SHELLOPT_LEN,STATUS=SHELLOPT_STATUS)
+        IF(SHELLOPT_STATUS.EQ.0.AND.SHELLOPT_LEN.GT.0) THEN
+          IF(SHELLOPT_ENV(1:1).EQ.'1') ENV_SHOPT=0
+        ENDIF
+        FASTSTR='1'
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_SWEEP_BOND_CACHE',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          IF(FASTSTR(1:1).EQ.'0') ENV_BC=0
+        ENDIF
+        FASTSTR=' '
+        CALL GET_ENVIRONMENT_VARIABLE('MSSPEC_SWEEP_BOND_MAXMB',
+     1       FASTSTR,LENGTH=FASTLEN,STATUS=FASTSTAT)
+        IF(FASTSTAT.EQ.0.AND.FASTLEN.GT.0) THEN
+          READ(FASTSTR,*,IOSTAT=FASTSTAT) ENV_BCMB
+          IF(FASTSTAT.NE.0.OR.ENV_BCMB.LT.1) ENV_BCMB=256
+        ENDIF
+      ENDIF
+      FAST_ACT=ENV_FAST
+      MP_FAR=ENV_MP
+      MP_RCUT=ENV_MPRC
+      LTAPER=ENV_LT
+      LTAPER_R1=ENV_LTR1
+      LTAPER_MIN=ENV_LTMIN
+      PROFILE=ENV_PROF
+      THREADREQ=MAX(1,ENV_THREQ)
+      NTHREAD=MIN(THREADREQ,OMP_GET_MAX_THREADS())
+      NTHREAD=MAX(1,NTHREAD)
+      NATOMS=0
+      LMAXMAX=0
+      DO JTYP=1,N_PROT
+        LMJ=LMAX(JTYP,JE)
+        NATOMS=NATOMS+NATYP(JTYP)
+        LMAXMAX=MAX(LMAXMAX,LMJ)
+      ENDDO
+      QMAX=(LMAXMAX+1)*(LMAXMAX+1)
+      NGCACHE=2*LMAXMAX
+      IF(BC_LOCKED.AND.BC_VALID.AND.(.NOT.BC_SKIPPED).AND.
+     1   (BC_JE.EQ.JE).AND.(BC_NAT.EQ.NATOMS).AND.
+     2   (BC_LMAX.EQ.LMAXMAX).AND.(SAV_NAT.EQ.NATOMS).AND.
+     3   (SAV_JE.EQ.JE).AND.(SAV_LM.EQ.LMAXMAX)) THEN
+        CACHE_OK=.FALSE.
+        CACHE_SINGLE=ENV_CSNGL
+        CACHE_ENABLED=ENV_CACHE
+        AXIAL_ENABLED=ENV_AXIAL
+        AXCHECK=ENV_AXCHK
+        AXVARC=ENV_AXVAR
+        SHELL_OPT=ENV_SHOPT
+        BC_USE=.TRUE.
+        ILO=1
+        IHI=NATOMS
+        USEMASK=ALLOCATED(SW_MASK)
+        IF(USEMASK) THEN
+          IF(SIZE(SW_MASK).LT.NATOMS) USEMASK=.FALSE.
+        ENDIF
+        USESRCMASK=ALLOCATED(SW_SRCMASK)
+        IF(USESRCMASK) THEN
+          IF(SIZE(SW_SRCMASK).LT.NATOMS) USESRCMASK=.FALSE.
+        ENDIF
+        IF((.NOT.USEMASK).AND.(SW_LO.GE.1).AND.(SW_HI.GE.SW_LO)
+     1     .AND.(SW_HI.LE.NATOMS)) THEN
+          ILO=SW_LO
+          IHI=SW_HI
+        ENDIF
+        IC=DCMPLX(0.D0,1.D0)
+        GOTO 910
+      ENDIF
+      IF(PROFILE.EQ.1) THEN
+        QSUM=0
+        QSELF=0
+        DO JTYP=1,N_PROT
+          LMJ=LMAX(JTYP,JE)
+          QJ=(LMJ+1)*(LMJ+1)
+          QSUM=QSUM+NATYP(JTYP)*QJ
+          QSELF=QSELF+NATYP(JTYP)*QJ*QJ
+        ENDDO
+        NGEOM=QSUM*(NATOMS-1)
+        NGAUNTCALL=QSUM*QSUM-QSELF
+        NGEOMNEW=NATOMS*(NATOMS-1)
+        NGAUNTNEW=QMAX*QMAX
+        WRITE(6,*) 'TREE_ACTION_PROFILE_BASE_CALLS',NGEOM,
+     1             NGAUNTCALL
+        WRITE(6,*) 'TREE_ACTION_PROFILE_CACHED_CALLS',NGEOMNEW,
+     1             NGAUNTNEW
+        WRITE(6,*) 'TREE_ACTION_PROFILE_CACHE_BYTES',
+     1             8*(NGCACHE+1)*QMAX*QMAX
+      ENDIF
+      IF(PROFILE.EQ.1) CALL SYSTEM_CLOCK(CLOCK0,CLOCK_RATE)
+C
+C     Build angle-independent Gaunt coefficients on a cache miss.
+C     The maximum required L is LJ+LK, no larger than 2*LMAXMAX.
+      IF(.NOT.ALLOCATED(GNTAB).OR.GNTAB_LMAX.NE.LMAXMAX) THEN
+        IF(ALLOCATED(GNTAB)) DEALLOCATE(GNTAB)
+        ALLOCATE(LCH(QMAX),MCH(QMAX))
+        ICH=0
+        DO LJ=0,LMAXMAX
+          DO MJ=-LJ,LJ
+            ICH=ICH+1
+            LCH(ICH)=LJ
+            MCH(ICH)=MJ
+          ENDDO
+        ENDDO
+        ALLOCATE(GNTAB(0:NGCACHE,QMAX,QMAX))
+        ALLOCATE(GNTWORK(0:N_GAUNT))
+        DO JLOC=1,QMAX
+          DO KLOC=1,QMAX
+            GNTWORK=0.D0
+            CALL GAUNT2(LCH(KLOC),MCH(KLOC),LCH(JLOC),MCH(JLOC),
+     1                  GNTWORK)
+            GNTAB(:,JLOC,KLOC)=GNTWORK(0:NGCACHE)
+          ENDDO
+        ENDDO
+        DEALLOCATE(GNTWORK,LCH,MCH)
+        GNTAB_LMAX=LMAXMAX
+      ENDIF
+      IC=DCMPLX(0.D0,1.D0)
+      IBESS=3
+      IF((.NOT.ALLOCATED(ATOM_TYPE)).OR.(SAV_NAT.NE.NATOMS).OR.
+     1   (SAV_JE.NE.JE).OR.(SAV_LM.NE.LMAXMAX)) THEN
+        IF(ALLOCATED(ATOM_TYPE)) DEALLOCATE(ATOM_TYPE)
+        IF(ALLOCATED(ATOM_NUM)) DEALLOCATE(ATOM_NUM)
+        IF(ALLOCATED(ATOM_BASE)) DEALLOCATE(ATOM_BASE)
+        IF(ALLOCATED(ATOM_Q)) DEALLOCATE(ATOM_Q)
+        IF(ALLOCATED(ATOM_LMAX)) DEALLOCATE(ATOM_LMAX)
+        ALLOCATE(ATOM_TYPE(NATOMS),ATOM_NUM(NATOMS),
+     1           ATOM_BASE(NATOMS),ATOM_Q(NATOMS),ATOM_LMAX(NATOMS))
+        JBASE=0
+        JATOM=0
+        DO JTYP=1,N_PROT
+          LMJ=LMAX(JTYP,JE)
+          QJ=(LMJ+1)*(LMJ+1)
+          DO JNUM=1,NATYP(JTYP)
+            JATOM=JATOM+1
+            ATOM_TYPE(JATOM)=JTYP
+            ATOM_NUM(JATOM)=JNUM
+            ATOM_BASE(JATOM)=JBASE
+            ATOM_Q(JATOM)=QJ
+            ATOM_LMAX(JATOM)=LMJ
+            JBASE=JBASE+QJ
+          ENDDO
+        ENDDO
+        SAV_NAT=NATOMS
+        SAV_JE=JE
+        SAV_LM=LMAXMAX
+        IF(JBASE.NE.N) THEN
+          WRITE(6,*) 'MS_MATRIX_ACTION_BLOCK dimension mismatch:',
+     1               JBASE,N
+        ENDIF
+      ENDIF
+C     Optional target-atom range for sweep (row-block) actions.
+C     IATLO=0 means all atoms; set by MS_SWEEP_MF only.
+      ILO=1
+      IHI=NATOMS
+      USEMASK=ALLOCATED(SW_MASK)
+      IF(USEMASK) THEN
+        IF(SIZE(SW_MASK).LT.NATOMS) USEMASK=.FALSE.
+      ENDIF
+      USESRCMASK=ALLOCATED(SW_SRCMASK)
+      IF(USESRCMASK) THEN
+        IF(SIZE(SW_SRCMASK).LT.NATOMS) USESRCMASK=.FALSE.
+      ENDIF
+      IF((.NOT.USEMASK).AND.(SW_LO.GE.1).AND.(SW_HI.GE.SW_LO)
+     1   .AND.(SW_HI.LE.NATOMS)) THEN
+        ILO=SW_LO
+        IHI=SW_HI
+      ENDIF
+C
+C     Reuse exact pair geometry across repeated Krylov operator actions.
+C     This cache contains spherical harmonics, spherical Bessel factors,
+C     and attenuation; energy-dependent T-matrix factors remain live.
+      PAIRLM=2*LMAXMAX
+      PAIRQ=(PAIRLM+1)*(PAIRLM+1)
+      PAIRL=PAIRLM+1
+      CACHELIMIT=536870912
+      CACHEBYTES=16_8*INT(NATOMS,8)*INT(NATOMS,8)*
+     1           INT(PAIRQ+PAIRL,8)+8_8*INT(NATOMS,8)*
+     2           INT(NATOMS,8)
+      CACHEBYTES=CACHEBYTES+24_8*INT(NATOMS,8)
+      CACHEBYTES=CACHEBYTES+24_8*INT(NATOMS,8)
+      CACHE_SINGLE=ENV_CSNGL
+      IF(CACHE_SINGLE) CACHEBYTES=8_8*INT(NATOMS,8)*
+     1     INT(NATOMS,8)*INT(PAIRQ+PAIRL,8)+
+     2     8_8*INT(NATOMS,8)*INT(NATOMS,8)+
+     3     24_8*INT(NATOMS,8)+24_8*INT(NATOMS,8)
+      CACHE_ENABLED=ENV_CACHE
+      AXIAL_ENABLED=ENV_AXIAL
+      AXCHECK=ENV_AXCHK
+      AXVARC=ENV_AXVAR
+      SHELL_OPT=ENV_SHOPT
+      CACHE_OK=.FALSE.
+      IF(CACHE_ENABLED.AND.CACHEBYTES.LE.CACHELIMIT) THEN
+        CACHE_OK=GEOMVALID.AND.OLDJE.EQ.JE.AND.
+     1           OLDNATOMS.EQ.NATOMS.AND.OLDLMAX.EQ.LMAXMAX
+        IF(CACHE_OK) THEN
+          IF(OLDVK.NE.DCMPLX(VK(JE))) CACHE_OK=.FALSE.
+          DO JATOM=1,NATOMS
+            JTYP=ATOM_TYPE(JATOM)
+            JNUM=ATOM_NUM(JATOM)
+            JATL=NCORR(JNUM,JTYP)
+            IF(OLDTYPE(JATOM).NE.JTYP.OR.OLDNUM(JATOM).NE.JNUM.OR.
+     1         OLDLM(JATOM).NE.ATOM_LMAX(JATOM)) CACHE_OK=.FALSE.
+            IF(OLDCOORD(1,JATOM).NE.DBLE(SYM_AT(1,JATL)).OR.
+     1         OLDCOORD(2,JATOM).NE.DBLE(SYM_AT(2,JATL)).OR.
+     2         OLDCOORD(3,JATOM).NE.DBLE(SYM_AT(3,JATL)))
+     3         CACHE_OK=.FALSE.
+          ENDDO
+        ENDIF
+        IF(.NOT.CACHE_OK) THEN
+          GEOMVALID=.FALSE.
+          IF(ALLOCATED(PAIRY)) DEALLOCATE(PAIRY)
+          IF(ALLOCATED(PAIRH)) DEALLOCATE(PAIRH)
+          IF(ALLOCATED(PAIRY_SP)) DEALLOCATE(PAIRY_SP)
+          IF(ALLOCATED(PAIRH_SP)) DEALLOCATE(PAIRH_SP)
+          IF(ALLOCATED(PAIRA)) DEALLOCATE(PAIRA)
+          IF(ALLOCATED(OLDTYPE)) DEALLOCATE(OLDTYPE)
+          IF(ALLOCATED(OLDNUM)) DEALLOCATE(OLDNUM)
+          IF(ALLOCATED(OLDLM)) DEALLOCATE(OLDLM)
+          IF(ALLOCATED(OLDCOORD)) DEALLOCATE(OLDCOORD)
+          IF(CACHE_SINGLE) THEN
+            ALLOCATE(PAIRY_SP(0:PAIRQ-1,NATOMS,NATOMS),STAT=IOS)
+            IF(IOS.EQ.0) ALLOCATE(
+     1           PAIRH_SP(0:PAIRLM,NATOMS,NATOMS),STAT=IOS)
+          ELSE
+            ALLOCATE(PAIRY(0:PAIRQ-1,NATOMS,NATOMS),STAT=IOS)
+            IF(IOS.EQ.0) ALLOCATE(
+     1           PAIRH(0:PAIRLM,NATOMS,NATOMS),STAT=IOS)
+          ENDIF
+          IF(IOS.EQ.0) ALLOCATE(PAIRA(NATOMS,NATOMS),STAT=IOS)
+          IF(IOS.EQ.0) ALLOCATE(OLDTYPE(NATOMS),OLDNUM(NATOMS),
+     1                          OLDLM(NATOMS),OLDCOORD(3,NATOMS),
+     2                          STAT=IOS)
+          IF(IOS.EQ.0) THEN
+            IF(CACHE_SINGLE) THEN
+              PAIRY_SP=CMPLX(0.,0.)
+              PAIRH_SP=CMPLX(0.,0.)
+            ELSE
+              PAIRY=DCMPLX(0.D0,0.D0)
+              PAIRH=DCMPLX(0.D0,0.D0)
+            ENDIF
+            PAIRA=0.D0
+            DO JATOM=1,NATOMS
+              JTYP=ATOM_TYPE(JATOM)
+              JNUM=ATOM_NUM(JATOM)
+              JATL=NCORR(JNUM,JTYP)
+              OLDTYPE(JATOM)=JTYP
+              OLDNUM(JATOM)=JNUM
+              OLDLM(JATOM)=ATOM_LMAX(JATOM)
+              OLDCOORD(1,JATOM)=DBLE(SYM_AT(1,JATL))
+              OLDCOORD(2,JATOM)=DBLE(SYM_AT(2,JATL))
+              OLDCOORD(3,JATOM)=DBLE(SYM_AT(3,JATL))
+            ENDDO
+            DO JATOM=1,NATOMS
+              JTYP=ATOM_TYPE(JATOM)
+              JNUM=ATOM_NUM(JATOM)
+              JATL=NCORR(JNUM,JTYP)
+              XJ=SYM_AT(1,JATL)
+              YJ=SYM_AT(2,JATL)
+              ZJ=SYM_AT(3,JATL)
+              LMJ=ATOM_LMAX(JATOM)
+              DO KATOM=1,NATOMS
+                IF(KATOM.NE.JATOM) THEN
+                  KTYP=ATOM_TYPE(KATOM)
+                  KNUM=ATOM_NUM(KATOM)
+                  KATL=NCORR(KNUM,KTYP)
+                  LMK=ATOM_LMAX(KATOM)
+                  XKJ=DBLE(SYM_AT(1,KATL)-XJ)
+                  YKJ=DBLE(SYM_AT(2,KATL)-YJ)
+                  ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
+                  RKJ=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
+                  KRKJ=DBLE(VK(JE))*RKJ
+                  ATTKJ=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ)
+                  EXPKJ=(XKJ+IC*YKJ)/RKJ
+                  ZDKJ=ZKJ/RKJ
+                  CALL SPH_HAR2(2*NL_M,ZDKJ,EXPKJ,YLM,LMJ+LMK)
+                  IBESS=3
+                  CALL BESPHE2(LMJ+LMK+1,IBESS,KRKJ,HL1)
+                  PAIRA(JATOM,KATOM)=ATTKJ
+                  DO L=0,LMJ+LMK
+                    IF(CACHE_SINGLE) THEN
+                      PAIRH_SP(L,JATOM,KATOM)=HL1(L)
+                    ELSE
+                      PAIRH(L,JATOM,KATOM)=HL1(L)
+                    ENDIF
+                    DO M=-L,L
+                      PAIRLOC=L*L+L+M
+                      IF(CACHE_SINGLE) THEN
+                        PAIRY_SP(PAIRLOC,JATOM,KATOM)=YLM(L,M)
+                      ELSE
+                        PAIRY(PAIRLOC,JATOM,KATOM)=YLM(L,M)
+                      ENDIF
+                    ENDDO
+                  ENDDO
+                ENDIF
+              ENDDO
+            ENDDO
+            OLDJE=JE
+            OLDNATOMS=NATOMS
+            OLDLMAX=LMAXMAX
+            OLDVK=DCMPLX(VK(JE))
+            GEOMVALID=.TRUE.
+            CACHE_OK=.TRUE.
+          ELSE
+            IF(ALLOCATED(PAIRY)) DEALLOCATE(PAIRY)
+            IF(ALLOCATED(PAIRH)) DEALLOCATE(PAIRH)
+            IF(ALLOCATED(PAIRY_SP)) DEALLOCATE(PAIRY_SP)
+            IF(ALLOCATED(PAIRH_SP)) DEALLOCATE(PAIRH_SP)
+            IF(ALLOCATED(PAIRA)) DEALLOCATE(PAIRA)
+            IF(ALLOCATED(OLDTYPE)) DEALLOCATE(OLDTYPE)
+            IF(ALLOCATED(OLDNUM)) DEALLOCATE(OLDNUM)
+            IF(ALLOCATED(OLDLM)) DEALLOCATE(OLDLM)
+            IF(ALLOCATED(OLDCOORD)) DEALLOCATE(OLDCOORD)
+          ENDIF
+        ENDIF
+      ELSE
+        GEOMVALID=.FALSE.
+        IF(ALLOCATED(PAIRY)) DEALLOCATE(PAIRY)
+        IF(ALLOCATED(PAIRH)) DEALLOCATE(PAIRH)
+        IF(ALLOCATED(PAIRY_SP)) DEALLOCATE(PAIRY_SP)
+        IF(ALLOCATED(PAIRH_SP)) DEALLOCATE(PAIRH_SP)
+        IF(ALLOCATED(PAIRA)) DEALLOCATE(PAIRA)
+        IF(ALLOCATED(OLDTYPE)) DEALLOCATE(OLDTYPE)
+        IF(ALLOCATED(OLDNUM)) DEALLOCATE(OLDNUM)
+        IF(ALLOCATED(OLDLM)) DEALLOCATE(OLDLM)
+        IF(ALLOCATED(OLDCOORD)) DEALLOCATE(OLDCOORD)
+      ENDIF
+      IF(PROFILE.EQ.1) WRITE(6,*)
+     1  'TREE_ACTION_GEOMETRY_CACHE',CACHE_OK,CACHE_ENABLED,
+     2  CACHEBYTES
+      IF(PROFILE.EQ.1) WRITE(6,*)
+     1  'TREE_ACTION_CACHE_SINGLE_PRECISION',CACHE_SINGLE
+C
+C     Precompute factorials once for Wigner-d fast path
+      IF(.NOT.ALLOCATED(FACT_TAB).OR.FACT_MAX.LT.2*NL_M) THEN
+        IF(ALLOCATED(FACT_TAB)) DEALLOCATE(FACT_TAB)
+        ALLOCATE(FACT_TAB(0:2*NL_M))
+        FACT_TAB(0)=1.D0
+        DO L=1,2*NL_M
+          FACT_TAB(L)=FACT_TAB(L-1)*DBLE(L)
+        ENDDO
+        FACT_MAX=2*NL_M
+      ENDIF
+C
+C     Distinct-bond Wigner-D and radial-shell axial translation cache.
+      BC_USE=.FALSE.
+      IF((ENV_BC.EQ.1).AND.(FAST_ACT.EQ.1).AND.AXIAL_ENABLED.AND.
+     1   (SHELL_OPT.EQ.1).AND.(AXCHECK.EQ.0).AND.(AXVARC.EQ.1).AND.
+     2   (MP_FAR.EQ.0).AND.(LTAPER.EQ.0).AND.(NATOMS.GT.1)) THEN
+        BC_KEY_OK=BC_VALID.AND.(BC_JE.EQ.JE).AND.
+     1            (BC_NAT.EQ.NATOMS).AND.(BC_LMAX.EQ.LMAXMAX).AND.
+     2            (BC_VK.EQ.DCMPLX(VK(JE)))
+        IF(BC_KEY_OK) THEN
+          DO JATOM=1,NATOMS
+            JATL=NCORR(ATOM_NUM(JATOM),ATOM_TYPE(JATOM))
+            IF(BC_COORD(1,JATOM).NE.DBLE(SYM_AT(1,JATL)).OR.
+     1         BC_COORD(2,JATOM).NE.DBLE(SYM_AT(2,JATL)).OR.
+     2         BC_COORD(3,JATOM).NE.DBLE(SYM_AT(3,JATL))) THEN
+              BC_KEY_OK=.FALSE.
+              EXIT
+            ENDIF
+          ENDDO
+        ENDIF
+        IF(BC_KEY_OK) THEN
+          BC_USE=(.NOT.BC_SKIPPED)
+        ELSE
+          BC_VALID=.FALSE.
+          BC_SKIPPED=.FALSE.
+          IF(ALLOCATED(BC_PACK_OFF)) DEALLOCATE(BC_PACK_OFF)
+          IF(ALLOCATED(BC_PAIR_BOND)) DEALLOCATE(BC_PAIR_BOND)
+          IF(ALLOCATED(BC_BOND_SHELL)) DEALLOCATE(BC_BOND_SHELL)
+          IF(ALLOCATED(BC_COORD)) DEALLOCATE(BC_COORD)
+          IF(ALLOCATED(BC_DL)) DEALLOCATE(BC_DL)
+          IF(ALLOCATED(BC_AX)) DEALLOCATE(BC_AX)
+          BC_HTSZ=65536
+          BC_MAXP=NATOMS*(NATOMS-1)
+          BC_MAXS=BC_MAXP
+          ALLOCATE(BC_HEAD(0:BC_HTSZ-1),BC_NEXT(BC_MAXP),
+     1             BC_BSHT(BC_MAXP),BC_BDX(BC_MAXP),
+     2             BC_BDY(BC_MAXP),BC_BDZ(BC_MAXP),
+     3             BC_SHHEAD(0:BC_HTSZ-1),BC_SHNEXT(BC_MAXS),
+     4             BC_SHRL(BC_MAXS),BC_PAIR_BOND(NATOMS,NATOMS),
+     5             BC_COORD(3,NATOMS),STAT=BC_IOS)
+          IF(BC_IOS.EQ.0) THEN
+            BC_HEAD=-1
+            BC_SHHEAD=-1
+            BC_PAIR_BOND=0
+            BC_NB=0
+            BC_NS=0
+            DO JATOM=1,NATOMS
+              JATL=NCORR(ATOM_NUM(JATOM),ATOM_TYPE(JATOM))
+              BC_COORD(1,JATOM)=DBLE(SYM_AT(1,JATL))
+              BC_COORD(2,JATOM)=DBLE(SYM_AT(2,JATL))
+              BC_COORD(3,JATOM)=DBLE(SYM_AT(3,JATL))
+            ENDDO
+            DO KATOM=1,NATOMS
+              KATL=NCORR(ATOM_NUM(KATOM),ATOM_TYPE(KATOM))
+              DO JATOM=1,NATOMS
+                JATL=NCORR(ATOM_NUM(JATOM),ATOM_TYPE(JATOM))
+                IF(KATL.EQ.JATL) CYCLE
+                BC_DX=BC_COORD(1,KATOM)-BC_COORD(1,JATOM)
+                BC_DY=BC_COORD(2,KATOM)-BC_COORD(2,JATOM)
+                BC_DZ=BC_COORD(3,KATOM)-BC_COORD(3,JATOM)
+                BC_IX=NINT(BC_DX*1.D4,8)
+                BC_IY=NINT(BC_DY*1.D4,8)
+                BC_IZ=NINT(BC_DZ*1.D4,8)
+                BC_H8=IEOR(IEOR(BC_IX*73856093_8,
+     1                BC_IY*19349663_8),BC_IZ*83492791_8)
+                BC_H=INT(IAND(BC_H8,INT(BC_HTSZ-1,8)))
+                BC_U=BC_HEAD(BC_H)
+                DO WHILE(BC_U.GT.0)
+                  IF(DABS(BC_DX-BC_BDX(BC_U)).LE.1.D-5.AND.
+     1               DABS(BC_DY-BC_BDY(BC_U)).LE.1.D-5.AND.
+     2               DABS(BC_DZ-BC_BDZ(BC_U)).LE.1.D-5) EXIT
+                  BC_U=BC_NEXT(BC_U)
+                ENDDO
+                IF(BC_U.LE.0) THEN
+                  BC_NB=BC_NB+1
+                  BC_U=BC_NB
+                  BC_BDX(BC_U)=BC_DX
+                  BC_BDY(BC_U)=BC_DY
+                  BC_BDZ(BC_U)=BC_DZ
+                  BC_NEXT(BC_U)=BC_HEAD(BC_H)
+                  BC_HEAD(BC_H)=BC_U
+                  BC_R=DSQRT(BC_DX*BC_DX+BC_DY*BC_DY+BC_DZ*BC_DZ)
+                  BC_IR=NINT(BC_R*1.D4,8)
+                  BC_H8=BC_IR*2654435761_8
+                  BC_H=INT(IAND(BC_H8,INT(BC_HTSZ-1,8)))
+                  BC_S=BC_SHHEAD(BC_H)
+                  DO WHILE(BC_S.GT.0)
+                    IF(DABS(BC_R-BC_SHRL(BC_S)).LE.1.D-5) EXIT
+                    BC_S=BC_SHNEXT(BC_S)
+                  ENDDO
+                  IF(BC_S.LE.0) THEN
+                    BC_NS=BC_NS+1
+                    BC_S=BC_NS
+                    BC_SHRL(BC_S)=BC_R
+                    BC_SHNEXT(BC_S)=BC_SHHEAD(BC_H)
+                    BC_SHHEAD(BC_H)=BC_S
+                  ENDIF
+                  BC_BSHT(BC_U)=BC_S
+                ENDIF
+                BC_PAIR_BOND(JATOM,KATOM)=BC_U
+              ENDDO
+            ENDDO
+            ALLOCATE(BC_PACK_OFF(0:LMAXMAX),
+     1               BC_BOND_SHELL(BC_NB),STAT=BC_IOS)
+            BC_NP=0
+            IF(BC_IOS.EQ.0) THEN
+              DO BC_L=0,LMAXMAX
+                BC_PACK_OFF(BC_L)=BC_NP
+                BC_NP=BC_NP+(2*BC_L+1)*(2*BC_L+1)
+              ENDDO
+              BC_BOND_SHELL(1:BC_NB)=BC_BSHT(1:BC_NB)
+            ENDIF
+            BC_BYTES=16_8*INT(BC_NP,8)*INT(BC_NB,8)+
+     1               16_8*INT(LMAXMAX+1,8)*INT(LMAXMAX+1,8)*
+     2               INT(2*LMAXMAX+1,8)*INT(BC_NS,8)+
+     3               4_8*INT(NATOMS,8)*INT(NATOMS,8)
+            BC_LIM=INT(ENV_BCMB,8)*1048576_8
+            IF(BC_IOS.EQ.0.AND.BC_BYTES.LE.BC_LIM) THEN
+              ALLOCATE(BC_DL(BC_NP,BC_NB),
+     1                 BC_AX(0:LMAXMAX,0:LMAXMAX,
+     2                       -LMAXMAX:LMAXMAX,BC_NS),
+     3                 STAT=BC_IOS)
+              IF(BC_IOS.EQ.0) THEN
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(BC_IB,BC_DX,BC_DY,BC_DZ,BC_R,BC_TH,BC_PH,BC_CB,
+C$OMP& BC_SB,BC_EPH,BC_ZPH,BC_RLM,BC_LS,BC_MS,BC_MT,BC_M1,BC_M2,
+C$OMP& BC_KMIN,BC_KMAX,BC_K,BC_ISGN,BC_SGN,BC_PREF,BC_SUMK,BC_IDX)
+                ALLOCATE(BC_RLM(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,
+     1                          0:NL_M-1))
+                ALLOCATE(BC_ZPH(-LMAXMAX:LMAXMAX))
+C$OMP DO SCHEDULE(STATIC)
+                DO BC_IB=1,BC_NB
+                  BC_DX=BC_BDX(BC_IB)
+                  BC_DY=BC_BDY(BC_IB)
+                  BC_DZ=BC_BDZ(BC_IB)
+                  BC_R=DSQRT(BC_DX*BC_DX+BC_DY*BC_DY+BC_DZ*BC_DZ)
+                  BC_TH=DACOS(MAX(-1.D0,MIN(1.D0,BC_DZ/BC_R)))
+                  BC_PH=DATAN2(BC_DY,BC_DX)
+                  BC_CB=DCOS(0.5D0*BC_TH)
+                  BC_SB=DSIN(0.5D0*BC_TH)
+                  BC_EPH=DCMPLX(DCOS(BC_PH),DSIN(BC_PH))
+                  BC_ZPH(0)=(1.D0,0.D0)
+                  DO BC_MS=1,LMAXMAX
+                    BC_ZPH(BC_MS)=BC_ZPH(BC_MS-1)*BC_EPH
+                    BC_ZPH(-BC_MS)=DCONJG(BC_ZPH(BC_MS))
+                  ENDDO
+                  DO BC_LS=0,LMAXMAX
+                    DO BC_M2=-BC_LS,BC_LS
+                      DO BC_M1=-BC_LS,BC_LS
+                        BC_KMIN=MAX(0,BC_M2-BC_M1)
+                        BC_KMAX=MIN(BC_LS+BC_M2,BC_LS-BC_M1)
+                        BC_SUMK=0.D0
+                        BC_PREF=DSQRT(FACT_TAB(BC_LS+BC_M2)*
+     1                    FACT_TAB(BC_LS-BC_M2)*
+     2                    FACT_TAB(BC_LS+BC_M1)*
+     3                    FACT_TAB(BC_LS-BC_M1))
+                        DO BC_K=BC_KMIN,BC_KMAX
+                          BC_ISGN=BC_M1-BC_M2+BC_K
+                          BC_SGN=1.D0
+                          IF(MOD(BC_ISGN,2).NE.0) BC_SGN=-1.D0
+                          BC_SUMK=BC_SUMK+BC_SGN*(BC_PREF/
+     1                      (FACT_TAB(BC_LS+BC_M2-BC_K)*
+     2                       FACT_TAB(BC_K)*
+     3                       FACT_TAB(BC_LS-BC_M1-BC_K)*
+     4                       FACT_TAB(BC_K+BC_M1-BC_M2)))*
+     5                      (BC_CB**(2*BC_LS+BC_M2-BC_M1-2*BC_K))*
+     6                      (BC_SB**(BC_M1-BC_M2+2*BC_K))
+                        ENDDO
+                        BC_RLM(BC_M2,BC_M1,BC_LS)=BC_SUMK
+                      ENDDO
+                    ENDDO
+                    DO BC_MT=-BC_LS,BC_LS
+                      DO BC_MS=-BC_LS,BC_LS
+                        BC_IDX=BC_PACK_OFF(BC_LS)+
+     1                    (BC_MT+BC_LS)*(2*BC_LS+1)+(BC_MS+BC_LS)+1
+                        BC_DL(BC_IDX,BC_IB)=BC_ZPH(BC_MS)*
+     1                    BC_RLM(BC_MT,BC_MS,BC_LS)
+                      ENDDO
+                    ENDDO
+                  ENDDO
+                ENDDO
+C$OMP END DO
+                DEALLOCATE(BC_RLM,BC_ZPH)
+C$OMP END PARALLEL
+                BC_ICP(0)=(1.D0,0.D0)
+                BC_ICP(1)=(0.D0,1.D0)
+                BC_ICP(2)=(-1.D0,0.D0)
+                BC_ICP(3)=(0.D0,-1.D0)
+                BC_IS4P=1.D0/DSQRT(4.D0*3.14159265358979323846D0)
+                DO BC_L=0,2*LMAXMAX
+                  BC_SQ2L1(BC_L)=DSQRT(DBLE(2*BC_L+1))*BC_IS4P
+                ENDDO
+                BC_AX=DCMPLX(0.D0,0.D0)
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(BC_IS,BC_R,BC_KR,BC_ATT,BC_CATT,BC_HL,BC_LT,
+C$OMP& BC_MT,BC_KOF,BC_KT,BC_LS,BC_JOF,BC_JS,BC_COEF,BC_L)
+                ALLOCATE(BC_HL(0:2*NL_M))
+C$OMP DO SCHEDULE(STATIC)
+                DO BC_IS=1,BC_NS
+                  BC_R=BC_SHRL(BC_IS)
+                  BC_KR=DBLE(VK(JE))*BC_R
+                  BC_ATT=DEXP(-DIMAG(DCMPLX(VK(JE)))*BC_R)
+                  BC_CATT=-BC_ATT*4.D0*3.14159265358979323846D0
+                  CALL BESPHE2(2*LMAXMAX+1,3,BC_KR,BC_HL)
+                  DO BC_LT=0,LMAXMAX
+                    BC_KOF=BC_LT*BC_LT+BC_LT+1
+                    DO BC_MT=-BC_LT,BC_LT
+                      BC_KT=BC_KOF+BC_MT
+                      DO BC_LS=ABS(BC_MT),LMAXMAX
+                        BC_JOF=BC_LS*BC_LS+BC_LS+1
+                        BC_JS=BC_JOF+BC_MT
+                        BC_COEF=DCMPLX(0.D0,0.D0)
+                        DO BC_L=ABS(BC_LS-BC_LT),BC_LS+BC_LT,2
+                          BC_COEF=BC_COEF+BC_ICP(MOD(BC_L,4))*
+     1                      BC_HL(BC_L)*BC_SQ2L1(BC_L)*
+     2                      GNTAB(BC_L,BC_JS,BC_KT)
+                        ENDDO
+                        BC_AX(BC_LS,BC_LT,BC_MT,BC_IS)=
+     1                    (IC*BC_CATT)*BC_COEF
+                      ENDDO
+                    ENDDO
+                  ENDDO
+                ENDDO
+C$OMP END DO
+                DEALLOCATE(BC_HL)
+C$OMP END PARALLEL
+                BC_JE=JE
+                BC_NAT=NATOMS
+                BC_LMAX=LMAXMAX
+                BC_NBOND=BC_NB
+                BC_NSHELL=BC_NS
+                BC_NPACK=BC_NP
+                BC_VK=DCMPLX(VK(JE))
+                BC_VALID=.TRUE.
+                BC_SKIPPED=.FALSE.
+                BC_USE=.TRUE.
+                BC_MIB=DBLE(BC_BYTES)/1048576.D0
+                WRITE(6,*) 'MSSPEC_SWEEP_BOND_CACHE ',
+     1            'bonds,shells,mib =',BC_NB,BC_NS,BC_MIB
+              ENDIF
+            ELSE
+              BC_JE=JE
+              BC_NAT=NATOMS
+              BC_LMAX=LMAXMAX
+              BC_VK=DCMPLX(VK(JE))
+              BC_VALID=.TRUE.
+              BC_SKIPPED=.TRUE.
+              BC_MIB=DBLE(BC_BYTES)/1048576.D0
+              WRITE(6,*) 'MSSPEC_SWEEP_BOND_CACHE SKIP ',
+     1          'bonds,shells,mib =',BC_NB,BC_NS,BC_MIB
+            ENDIF
+          ENDIF
+          IF(ALLOCATED(BC_HEAD)) DEALLOCATE(BC_HEAD)
+          IF(ALLOCATED(BC_NEXT)) DEALLOCATE(BC_NEXT)
+          IF(ALLOCATED(BC_BSHT)) DEALLOCATE(BC_BSHT)
+          IF(ALLOCATED(BC_BDX)) DEALLOCATE(BC_BDX)
+          IF(ALLOCATED(BC_BDY)) DEALLOCATE(BC_BDY)
+          IF(ALLOCATED(BC_BDZ)) DEALLOCATE(BC_BDZ)
+          IF(ALLOCATED(BC_SHHEAD)) DEALLOCATE(BC_SHHEAD)
+          IF(ALLOCATED(BC_SHNEXT)) DEALLOCATE(BC_SHNEXT)
+          IF(ALLOCATED(BC_SHRL)) DEALLOCATE(BC_SHRL)
+          IF(.NOT.BC_USE) THEN
+            IF(ALLOCATED(BC_PACK_OFF)) DEALLOCATE(BC_PACK_OFF)
+            IF(ALLOCATED(BC_PAIR_BOND)) DEALLOCATE(BC_PAIR_BOND)
+            IF(ALLOCATED(BC_BOND_SHELL)) DEALLOCATE(BC_BOND_SHELL)
+            IF(.NOT.BC_SKIPPED) THEN
+              IF(ALLOCATED(BC_COORD)) DEALLOCATE(BC_COORD)
+            ENDIF
+            IF(ALLOCATED(BC_DL)) DEALLOCATE(BC_DL)
+            IF(ALLOCATED(BC_AX)) DEALLOCATE(BC_AX)
+          ENDIF
+        ENDIF
+      ENDIF
+      IF(BC_BUILD_ONLY) THEN
+        RETURN
+      ENDIF
+  910 CONTINUE
+C     Give each thread complete target-atom rows.  This removes the
+C     replicated N*NRHS*NTHREAD output slabs and the final reduction.
+C     Source atoms are summed in their original order for each target.
+      IF(USEMASK) THEN
+        DO KATOM=1,NATOMS
+          IF(SW_MASK(KATOM).EQ.1) THEN
+            IROW0=ATOM_BASE(KATOM)+1
+            IROW1=ATOM_BASE(KATOM)+ATOM_Q(KATOM)
+            Y(IROW0:IROW1,1:NRHS)=DCMPLX(0.D0,0.D0)
+          ENDIF
+        ENDDO
+      ELSE
+        IROW0=ATOM_BASE(ILO)+1
+        IROW1=ATOM_BASE(IHI)+ATOM_Q(IHI)
+        Y(IROW0:IROW1,1:NRHS)=DCMPLX(0.D0,0.D0)
+      ENDIF
+      NACT_K=0
+      KONLY=0
+      IF(USEMASK) THEN
+        DO KATOM=1,NATOMS
+          IF(SW_MASK(KATOM).EQ.1) THEN
+            NACT_K=NACT_K+1
+            KONLY=KATOM
+          ENDIF
+        ENDDO
+      ELSE
+        NACT_K=IHI-ILO+1
+        KONLY=ILO
+      ENDIF
+      IF(BC_USE) THEN
+        IF((SAV_Q.NE.QMAX).OR.(SAV_NR.NE.NRHS).OR.
+     1     (SAV_NT.NE.NTHREAD).OR.(.NOT.ALLOCATED(YTHR_SAV))) THEN
+          IF(ALLOCATED(YTHR_SAV)) DEALLOCATE(YTHR_SAV)
+          IF(ALLOCATED(XS_SAV)) DEALLOCATE(XS_SAV)
+          IF(ALLOCATED(YT_SAV)) DEALLOCATE(YT_SAV)
+          ALLOCATE(YTHR_SAV(QMAX,NRHS,NTHREAD))
+          ALLOCATE(XS_SAV(QMAX,NRHS,NTHREAD))
+          ALLOCATE(YT_SAV(QMAX,NRHS,NTHREAD))
+          SAV_Q=QMAX
+          SAV_NR=NRHS
+          SAV_NT=NTHREAD
+        ENDIF
+        IF((NACT_K.EQ.1).AND.(NTHREAD.GT.1)) THEN
+          KATOM=KONLY
+          KTYP=ATOM_TYPE(KATOM)
+          KNUM=ATOM_NUM(KATOM)
+          KBASE=ATOM_BASE(KATOM)
+          QK=ATOM_Q(KATOM)
+          LMK=ATOM_LMAX(KATOM)
+          KATL=NCORR(KNUM,KTYP)
+          YTHR_SAV(1:QK,1:NRHS,1:NTHREAD)=DCMPLX(0.D0,0.D0)
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(TID,JATOM,JTYP,JNUM,JATL,LMJ,QJ,JBASE,JLOC,JLIN,
+C$OMP& IRHS,BC_U,BC_S)
+          TID=OMP_GET_THREAD_NUM()+1
+C$OMP DO SCHEDULE(STATIC)
+          DO JATOM=1,NATOMS
+            IF(USESRCMASK) THEN
+              IF(SW_SRCMASK(JATOM).NE.1) CYCLE
+            ENDIF
+            JTYP=ATOM_TYPE(JATOM)
+            JNUM=ATOM_NUM(JATOM)
+            JBASE=ATOM_BASE(JATOM)
+            QJ=ATOM_Q(JATOM)
+            LMJ=ATOM_LMAX(JATOM)
+            JATL=NCORR(JNUM,JTYP)
+            IF(KATL.EQ.JATL) THEN
+              DO IRHS=1,NRHS
+                DO JLOC=1,QJ
+                  JLIN=JBASE+JLOC
+                  YTHR_SAV(JLOC,IRHS,TID)=YTHR_SAV(JLOC,IRHS,TID)
+     1                                    +X(JLIN,IRHS)
+                ENDDO
+              ENDDO
+            ELSE
+              BC_U=BC_PAIR_BOND(JATOM,KATOM)
+              BC_S=BC_BOND_SHELL(BC_U)
+              DO IRHS=1,NRHS
+                DO JLOC=1,QJ
+                  XS_SAV(JLOC,IRHS,TID)=X(JBASE+JLOC,IRHS)
+                ENDDO
+              ENDDO
+              CALL MS_AXIAL_PAIR_CACHED(JE,NRHS,LMJ,LMK,KTYP,
+     1             LMAXMAX,QMAX,BC_NPACK,BC_PACK_OFF,
+     2             BC_DL(1,BC_U),BC_AX(0,0,-LMAXMAX,BC_S),
+     3             XS_SAV(1,1,TID),YTHR_SAV(1,1,TID))
+            ENDIF
+          ENDDO
+C$OMP END DO
+C$OMP END PARALLEL
+          DO TID=1,NTHREAD
+            DO IRHS=1,NRHS
+              DO JLOC=1,QK
+                Y(KBASE+JLOC,IRHS)=Y(KBASE+JLOC,IRHS)
+     1                             +YTHR_SAV(JLOC,IRHS,TID)
+              ENDDO
+            ENDDO
+          ENDDO
+        ELSE
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(TID,JATOM,KATOM,JTYP,JNUM,JATL,KTYP,KNUM,KATL,LMJ,LMK,
+C$OMP& QJ,QK,JBASE,KBASE,JLOC,JLIN,KLIN,IRHS,BC_U,BC_S)
+          TID=OMP_GET_THREAD_NUM()+1
+C$OMP DO SCHEDULE(STATIC)
+          DO KATOM=ILO,IHI
+            IF(USEMASK) THEN
+              IF(SW_MASK(KATOM).NE.1) CYCLE
+            ENDIF
+            KTYP=ATOM_TYPE(KATOM)
+            KNUM=ATOM_NUM(KATOM)
+            KBASE=ATOM_BASE(KATOM)
+            QK=ATOM_Q(KATOM)
+            LMK=ATOM_LMAX(KATOM)
+            KATL=NCORR(KNUM,KTYP)
+            YT_SAV(1:QK,1:NRHS,TID)=DCMPLX(0.D0,0.D0)
+            DO JATOM=1,NATOMS
+              IF(USESRCMASK) THEN
+                IF(SW_SRCMASK(JATOM).NE.1) CYCLE
+              ENDIF
+              JTYP=ATOM_TYPE(JATOM)
+              JNUM=ATOM_NUM(JATOM)
+              JBASE=ATOM_BASE(JATOM)
+              QJ=ATOM_Q(JATOM)
+              LMJ=ATOM_LMAX(JATOM)
+              JATL=NCORR(JNUM,JTYP)
+              IF(KATL.EQ.JATL) THEN
+                DO IRHS=1,NRHS
+                  DO JLOC=1,QJ
+                    YT_SAV(JLOC,IRHS,TID)=YT_SAV(JLOC,IRHS,TID)
+     1                                    +X(JBASE+JLOC,IRHS)
+                  ENDDO
+                ENDDO
+              ELSE
+                BC_U=BC_PAIR_BOND(JATOM,KATOM)
+                BC_S=BC_BOND_SHELL(BC_U)
+                DO IRHS=1,NRHS
+                  DO JLOC=1,QJ
+                    XS_SAV(JLOC,IRHS,TID)=X(JBASE+JLOC,IRHS)
+                  ENDDO
+                ENDDO
+                CALL MS_AXIAL_PAIR_CACHED(JE,NRHS,LMJ,LMK,KTYP,
+     1               LMAXMAX,QMAX,BC_NPACK,BC_PACK_OFF,
+     2               BC_DL(1,BC_U),BC_AX(0,0,-LMAXMAX,BC_S),
+     3               XS_SAV(1,1,TID),YT_SAV(1,1,TID))
+              ENDIF
+            ENDDO
+            DO IRHS=1,NRHS
+              DO JLOC=1,QK
+                Y(KBASE+JLOC,IRHS)=YT_SAV(JLOC,IRHS,TID)
+              ENDDO
+            ENDDO
+          ENDDO
+C$OMP END DO
+C$OMP END PARALLEL
+        ENDIF
+      ELSEIF((FAST_ACT.EQ.1).AND.AXIAL_ENABLED.AND.(SHELL_OPT.EQ.1).AND.
+     1   (AXCHECK.EQ.0).AND.(AXVARC.EQ.1)) THEN
+        IF((NACT_K.EQ.1).AND.(NTHREAD.GT.1)) THEN
+          KATOM=KONLY
+          KTYP=ATOM_TYPE(KATOM)
+          KNUM=ATOM_NUM(KATOM)
+          KBASE=ATOM_BASE(KATOM)
+          QK=ATOM_Q(KATOM)
+          LMK=ATOM_LMAX(KATOM)
+          KATL=NCORR(KNUM,KTYP)
+          ALLOCATE(YTHR(QMAX,NRHS,NTHREAD))
+          YTHR=DCMPLX(0.D0,0.D0)
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(TID,JATOM,JTYP,JNUM,JATL,LMJ,QJ,JBASE,JLOC,JLIN,
+C$OMP& IRHS,XJ,YJ,ZJ,XKJ,YKJ,ZKJ,RKJ_D,KRKJ,ATTKJ,PAIR_MP,L_EFF,
+C$OMP& LMS_E,LMT_E,RLM_LOC,ZPH_LOC,DL_LOC,XS_LOC,YT_LOC)
+          TID=OMP_GET_THREAD_NUM()+1
+          ALLOCATE(RLM_LOC(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,0:NL_M-1))
+          ALLOCATE(ZPH_LOC(-LMAXMAX:LMAXMAX))
+          ALLOCATE(DL_LOC(-LMAXMAX:LMAXMAX,-LMAXMAX:LMAXMAX,0:LMAXMAX))
+          ALLOCATE(XS_LOC(QMAX,NRHS),YT_LOC(QMAX,NRHS))
+C$OMP DO SCHEDULE(STATIC)
+          DO JATOM=1,NATOMS
+            IF(USESRCMASK) THEN
+              IF(SW_SRCMASK(JATOM).NE.1) CYCLE
+            ENDIF
+            JTYP=ATOM_TYPE(JATOM)
+            JNUM=ATOM_NUM(JATOM)
+            JBASE=ATOM_BASE(JATOM)
+            QJ=ATOM_Q(JATOM)
+            LMJ=ATOM_LMAX(JATOM)
+            JATL=NCORR(JNUM,JTYP)
+            IF(KATL.EQ.JATL) THEN
+              DO IRHS=1,NRHS
+                DO JLOC=1,QJ
+                  JLIN=JBASE+JLOC
+                  YTHR(JLOC,IRHS,TID)=YTHR(JLOC,IRHS,TID)
+     1                                +X(JLIN,IRHS)
+                ENDDO
+              ENDDO
+            ELSE
+              XJ=SYM_AT(1,JATL)
+              YJ=SYM_AT(2,JATL)
+              ZJ=SYM_AT(3,JATL)
+              XKJ=DBLE(SYM_AT(1,KATL)-XJ)
+              YKJ=DBLE(SYM_AT(2,KATL)-YJ)
+              ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
+              RKJ_D=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
+              KRKJ=DBLE(VK(JE))*RKJ_D
+              IF(CACHE_OK) THEN
+                ATTKJ=PAIRA(JATOM,KATOM)
+              ELSE
+                ATTKJ=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ_D)
+              ENDIF
+              PAIR_MP=0
+              IF((MP_FAR.EQ.1).AND.(RKJ_D.GE.MP_RCUT)) PAIR_MP=1
+              LMS_E=LMJ
+              LMT_E=LMK
+              IF((LTAPER.EQ.1).AND.(RKJ_D.GT.LTAPER_R1)) THEN
+                L_EFF=MAX(LTAPER_MIN,
+     1                INT(DBLE(LMAXMAX)*LTAPER_R1/RKJ_D+0.5D0))
+                LMS_E=MIN(LMJ,L_EFF)
+                LMT_E=MIN(LMK,L_EFF)
+              ENDIF
+              DO IRHS=1,NRHS
+                DO JLOC=1,QJ
+                  XS_LOC(JLOC,IRHS)=X(JBASE+JLOC,IRHS)
+                ENDDO
+              ENDDO
+              CALL MS_AXIAL_PAIR_FAST(JE,NRHS,LMJ,LMK,LMS_E,LMT_E,
+     1             KTYP,LMAXMAX,QMAX,NGCACHE,GNTAB,FACT_TAB,
+     2             XS_LOC,YTHR(1,1,TID),KRKJ,ATTKJ,XKJ,YKJ,ZKJ,
+     3             PAIR_MP,RLM_LOC,ZPH_LOC,DL_LOC)
+            ENDIF
+          ENDDO
+C$OMP END DO
+          DEALLOCATE(RLM_LOC,ZPH_LOC,DL_LOC,XS_LOC,YT_LOC)
+C$OMP END PARALLEL
+          DO TID=1,NTHREAD
+            DO IRHS=1,NRHS
+              DO JLOC=1,QK
+                Y(KBASE+JLOC,IRHS)=Y(KBASE+JLOC,IRHS)
+     1                             +YTHR(JLOC,IRHS,TID)
+              ENDDO
+            ENDDO
+          ENDDO
+          DEALLOCATE(YTHR)
+        ELSE
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(JATOM,KATOM,JTYP,JNUM,JATL,KTYP,KNUM,KATL,LMJ,LMK,
+C$OMP& QJ,QK,JBASE,KBASE,JLOC,JLIN,KLIN,IRHS,XJ,YJ,ZJ,XKJ,YKJ,ZKJ,
+C$OMP& RKJ_D,KRKJ,ATTKJ,PAIR_MP,L_EFF,LMS_E,LMT_E,
+C$OMP& RLM_LOC,ZPH_LOC,DL_LOC,XS_LOC,YT_LOC)
+          ALLOCATE(RLM_LOC(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,0:NL_M-1))
+          ALLOCATE(ZPH_LOC(-LMAXMAX:LMAXMAX))
+          ALLOCATE(DL_LOC(-LMAXMAX:LMAXMAX,-LMAXMAX:LMAXMAX,0:LMAXMAX))
+          ALLOCATE(XS_LOC(QMAX,NRHS),YT_LOC(QMAX,NRHS))
+C$OMP DO SCHEDULE(STATIC)
+          DO KATOM=ILO,IHI
+            IF(USEMASK) THEN
+              IF(SW_MASK(KATOM).NE.1) CYCLE
+            ENDIF
+            KTYP=ATOM_TYPE(KATOM)
+            KNUM=ATOM_NUM(KATOM)
+            KBASE=ATOM_BASE(KATOM)
+            QK=ATOM_Q(KATOM)
+            LMK=ATOM_LMAX(KATOM)
+            KATL=NCORR(KNUM,KTYP)
+            DO JATOM=1,NATOMS
+              IF(USESRCMASK) THEN
+                IF(SW_SRCMASK(JATOM).NE.1) CYCLE
+              ENDIF
+              JTYP=ATOM_TYPE(JATOM)
+              JNUM=ATOM_NUM(JATOM)
+              JBASE=ATOM_BASE(JATOM)
+              QJ=ATOM_Q(JATOM)
+              LMJ=ATOM_LMAX(JATOM)
+              JATL=NCORR(JNUM,JTYP)
+              IF(KATL.EQ.JATL) THEN
+                DO IRHS=1,NRHS
+                  DO JLOC=1,QJ
+                    JLIN=JBASE+JLOC
+                    KLIN=KBASE+JLOC
+                    Y(KLIN,IRHS)=Y(KLIN,IRHS)+X(JLIN,IRHS)
+                  ENDDO
+                ENDDO
+              ELSE
+                XJ=SYM_AT(1,JATL)
+                YJ=SYM_AT(2,JATL)
+                ZJ=SYM_AT(3,JATL)
+                XKJ=DBLE(SYM_AT(1,KATL)-XJ)
+                YKJ=DBLE(SYM_AT(2,KATL)-YJ)
+                ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
+                RKJ_D=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
+                KRKJ=DBLE(VK(JE))*RKJ_D
+                IF(CACHE_OK) THEN
+                  ATTKJ=PAIRA(JATOM,KATOM)
+                ELSE
+                  ATTKJ=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ_D)
+                ENDIF
+                PAIR_MP=0
+                IF((MP_FAR.EQ.1).AND.(RKJ_D.GE.MP_RCUT)) PAIR_MP=1
+                LMS_E=LMJ
+                LMT_E=LMK
+                IF((LTAPER.EQ.1).AND.(RKJ_D.GT.LTAPER_R1)) THEN
+                  L_EFF=MAX(LTAPER_MIN,
+     1                  INT(DBLE(LMAXMAX)*LTAPER_R1/RKJ_D+0.5D0))
+                  LMS_E=MIN(LMJ,L_EFF)
+                  LMT_E=MIN(LMK,L_EFF)
+                ENDIF
+                DO IRHS=1,NRHS
+                  DO JLOC=1,QJ
+                    XS_LOC(JLOC,IRHS)=X(JBASE+JLOC,IRHS)
+                  ENDDO
+                ENDDO
+                YT_LOC(1:QK,1:NRHS)=DCMPLX(0.D0,0.D0)
+                CALL MS_AXIAL_PAIR_FAST(JE,NRHS,LMJ,LMK,LMS_E,LMT_E,
+     1               KTYP,LMAXMAX,QMAX,NGCACHE,GNTAB,FACT_TAB,
+     2               XS_LOC,YT_LOC,KRKJ,ATTKJ,XKJ,YKJ,ZKJ,
+     3               PAIR_MP,RLM_LOC,ZPH_LOC,DL_LOC)
+                DO IRHS=1,NRHS
+                  DO JLOC=1,QK
+                    Y(KBASE+JLOC,IRHS)=Y(KBASE+JLOC,IRHS)
+     1                                 +YT_LOC(JLOC,IRHS)
+                  ENDDO
+                ENDDO
+              ENDIF
+            ENDDO
+          ENDDO
+C$OMP END DO
+          DEALLOCATE(RLM_LOC,ZPH_LOC,DL_LOC,XS_LOC,YT_LOC)
+C$OMP END PARALLEL
+        ENDIF
+      ELSE
+C$OMP PARALLEL DEFAULT(SHARED) NUM_THREADS(NTHREAD)
+C$OMP& PRIVATE(JATOM,KATOM,JTYP,JNUM,JATL,KTYP,KNUM,KATL,LMJ,LMK,
+C$OMP& PAIRLOC,QJ,QK,JBASE,KBASE,JLOC,KLOC,LJ,LK,MJ,MK,L_MIN,L_MAX,
+C$OMP& L,M,JLIN,KLIN,IRHS,IBESS,TLK,SUM_L,XJ,YJ,ZJ,XKJ,YKJ,ZKJ,
+C$OMP& RKJ,KRKJ,ATTKJ,EXPKJ,ZDKJ,YLM,HL1)
+C$OMP DO SCHEDULE(STATIC)
+      DO KATOM=ILO,IHI
+        IF(USEMASK) THEN
+          IF(SW_MASK(KATOM).NE.1) CYCLE
+        ENDIF
+        KTYP=ATOM_TYPE(KATOM)
+        KNUM=ATOM_NUM(KATOM)
+        KBASE=ATOM_BASE(KATOM)
+        QK=ATOM_Q(KATOM)
+        LMK=ATOM_LMAX(KATOM)
+        KATL=NCORR(KNUM,KTYP)
+        DO JATOM=1,NATOMS
+          IF(USESRCMASK) THEN
+            IF(SW_SRCMASK(JATOM).NE.1) CYCLE
+          ENDIF
+          JTYP=ATOM_TYPE(JATOM)
+          JNUM=ATOM_NUM(JATOM)
+          JBASE=ATOM_BASE(JATOM)
+          QJ=ATOM_Q(JATOM)
+          LMJ=ATOM_LMAX(JATOM)
+          JATL=NCORR(JNUM,JTYP)
+          XJ=SYM_AT(1,JATL)
+          YJ=SYM_AT(2,JATL)
+          ZJ=SYM_AT(3,JATL)
+          IF(KATL.EQ.JATL) THEN
+            DO JLOC=1,QJ
+              JLIN=JBASE+JLOC
+              KLIN=KBASE+JLOC
+              DO IRHS=1,NRHS
+                Y(KLIN,IRHS)=Y(KLIN,IRHS)+X(JLIN,IRHS)
+              ENDDO
+            ENDDO
+          ELSE
+            IF(CACHE_OK) THEN
+              ATTKJ=PAIRA(JATOM,KATOM)
+              DO L=0,LMJ+LMK
+                IF(CACHE_SINGLE) THEN
+                  HL1(L)=PAIRH_SP(L,JATOM,KATOM)
+                ELSE
+                  HL1(L)=PAIRH(L,JATOM,KATOM)
+                ENDIF
+                DO M=-L,L
+                  PAIRLOC=L*L+L+M
+                  IF(CACHE_SINGLE) THEN
+                    YLM(L,M)=PAIRY_SP(PAIRLOC,JATOM,KATOM)
+                  ELSE
+                    YLM(L,M)=PAIRY(PAIRLOC,JATOM,KATOM)
+                  ENDIF
+                ENDDO
+              ENDDO
+            ELSE
+              XKJ=DBLE(SYM_AT(1,KATL)-XJ)
+              YKJ=DBLE(SYM_AT(2,KATL)-YJ)
+              ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
+              RKJ=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
+              KRKJ=DBLE(VK(JE))*RKJ
+              ATTKJ=DEXP(-DIMAG(DCMPLX(VK(JE)))*RKJ)
+              EXPKJ=(XKJ+IC*YKJ)/RKJ
+              ZDKJ=ZKJ/RKJ
+              CALL SPH_HAR2(2*NL_M,ZDKJ,EXPKJ,YLM,LMJ+LMK)
+              IBESS=3
+              CALL BESPHE2(LMJ+LMK+1,IBESS,KRKJ,HL1)
+            ENDIF
+            IF(AXIAL_ENABLED) THEN
+              IF(CACHE_OK) THEN
+                XKJ=DBLE(SYM_AT(1,KATL)-XJ)
+                YKJ=DBLE(SYM_AT(2,KATL)-YJ)
+                ZKJ=DBLE(SYM_AT(3,KATL)-ZJ)
+                RKJ=DSQRT(XKJ*XKJ+YKJ*YKJ+ZKJ*ZKJ)
+                KRKJ=DBLE(VK(JE))*RKJ
+                ATTKJ=PAIRA(JATOM,KATOM)
+              ENDIF
+              CALL MS_AXIAL_PAIR_ACTION(JE,NRHS,LMJ,LMK,KTYP,
+     1             JBASE,KBASE,QMAX,NGCACHE,GNTAB,X,Y,KRKJ,
+     2             ATTKJ,XKJ,YKJ,ZKJ,SHELL_OPT)
+            ELSE
+            JLOC=0
+            DO LJ=0,LMJ
+              DO MJ=-LJ,LJ
+                JLOC=JLOC+1
+                JLIN=JBASE+JLOC
+                KLOC=0
+                DO LK=0,LMK
+                  L_MIN=ABS(LK-LJ)
+                  L_MAX=LK+LJ
+                  TLK=DCMPLX(TL(LK,1,KTYP,JE))
+                  DO MK=-LK,LK
+                    KLOC=KLOC+1
+                    KLIN=KBASE+KLOC
+                    SUM_L=DCMPLX(0.D0,0.D0)
+                    DO L=L_MIN,L_MAX,2
+                      M=MJ-MK
+                      IF(ABS(M).LE.L) THEN
+                        SUM_L=SUM_L+(IC**L)*HL1(L)*
+     1                       YLM(L,M)*GNTAB(L,JLOC,KLOC)
+                      ENDIF
+                    ENDDO
+                    SUM_L=-TLK*SUM_L*ATTKJ*4.D0*PI*IC
+                    DO IRHS=1,NRHS
+                      Y(KLIN,IRHS)=Y(KLIN,IRHS)+
+     1                    SUM_L*X(JLIN,IRHS)
+                    ENDDO
+                  ENDDO
+                ENDDO
+              ENDDO
+            ENDDO
+            ENDIF
+          ENDIF
+        ENDDO
+      ENDDO
+C$OMP END DO
+C$OMP END PARALLEL
+      ENDIF
+      IF(PROFILE.EQ.1) THEN
+        CALL SYSTEM_CLOCK(CLOCK1)
+        ACTION_SEC=DBLE(CLOCK1-CLOCK0)/DBLE(CLOCK_RATE)
+        WRITE(6,*) 'TREE_ACTION_PROFILE_SECONDS',ACTION_SEC
+      ENDIF
+      RETURN
+      END
+
+C=======================================================================
+C
+
+      SUBROUTINE MS_AXIAL_PAIR_ACTION(JE,NRHS,LMS,LMT,KTYP,
+     1                                JBASE,KBASE,QMAX,NGCACHE,
+     2                                GNTAB,X,Y,KR,ATT,DX,DY,DZ,
+     3                                SHELL_ONLY)
+C
+C   Exact rotation--axial-translation--inverse-rotation action for one
+C   directed spherical, non-spin pair.  The direct path remains default.
+C   This prototype uses the repository's DJMN2 Wigner-d recurrence.
+C
+      USE DIM_MOD
+      USE TRANS_MOD
+      INTEGER JE,NRHS,LMS,LMT,KTYP,JBASE,KBASE,QMAX,NGCACHE
+      INTEGER SHELL_ONLY
+      INTEGER QS,QT,LS,LT,MS,MT,L,M,JS,KT,IS,IT,IRHS
+      INTEGER JOFF,KOFF,JIDX,KIDX,LMAXROT,AXVAR,AXSTAT,AXLEN
+      COMPLEX*16 X(LINMAX*NATCLU_M,NRHS)
+      COMPLEX*16 Y(LINMAX*NATCLU_M,NRHS)
+      REAL*8 GNTAB(0:NGCACHE,QMAX,QMAX)
+      REAL*8 KR,ATT,DX,DY,DZ,THETA,PHI,PI
+      REAL*8 RLM(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,0:NL_M-1)
+      COMPLEX*16, ALLOCATABLE :: DS(:,:),DT(:,:),XR(:,:),YR(:,:)
+      COMPLEX*16, ALLOCATABLE :: YTMP(:,:),YDIR(:,:)
+      COMPLEX*16 H(0:2*NL_M)
+      COMPLEX*16 YLM(0:2*NL_M,-2*NL_M:2*NL_M),EXPKJ
+      COMPLEX*16 PHASE,COEF,TLK,IC,ZPHI
+      COMPLEX*16 DIFFN,DENOM,SUM_L
+      LOGICAL CHECKAXIAL
+      CHARACTER*1 CHECKVAL
+      CHARACTER*8 AXVARSTR
+      INTEGER AXCHECK,AXVARC
+      COMMON /MSAXENV/ AXCHECK,AXVARC
+      EXTERNAL DJMN2
+      DATA PI /3.14159265358979323846D0/
+      DATA IC /(0.D0,1.D0)/
+C
+      QS=(LMS+1)*(LMS+1)
+      QT=(LMT+1)*(LMT+1)
+      CHECKAXIAL=(AXCHECK.EQ.1)
+      IF(CHECKAXIAL.AND.KBASE.EQ.0.AND.JBASE.GT.0.AND.
+     1   JBASE.LT.2*QMAX) ALLOCATE(YTMP(QT,NRHS),YDIR(QT,NRHS))
+      AXVAR=AXVARC
+      LMAXROT=MAX(LMS,LMT)
+      THETA=DACOS(MAX(-1.D0,MIN(1.D0,DZ/
+     1       DSQRT(DX*DX+DY*DY+DZ*DZ))))
+      PHI=DATAN2(DY,DX)
+      ALLOCATE(DS(QS,QS),DT(QT,QT),XR(QS,NRHS),YR(QT,NRHS))
+      DS=DCMPLX(0.D0,0.D0)
+      DT=DCMPLX(0.D0,0.D0)
+C
+C     D_l(m_out,m_in)=exp(+i*m_out*phi) d_l(m_out,m_in,+theta).
+C     This is the convention verified against the direct Gaunt expansion.
+      DO LS=0,LMS
+        IF(MOD(AXVAR,2).EQ.0) THEN
+          CALL WIGNER_D_DP(-THETA,RLM,LS)
+        ELSE
+          CALL WIGNER_D_DP(THETA,RLM,LS)
+        ENDIF
+        JOFF=LS*LS
+        DO MS=-LS,LS
+          IF(AXVAR.LT.2) THEN
+            ZPHI=EXP(DCMPLX(0.D0,DBLE(MS)*PHI))
+          ELSE
+            ZPHI=EXP(DCMPLX(0.D0,-DBLE(MS)*PHI))
+          ENDIF
+          DO MT=-LS,LS
+            JS=JOFF+MS+LS+1
+            KT=JOFF+MT+LS+1
+            DS(JS,KT)=ZPHI*DBLE(RLM(MT,MS,LS))
+          ENDDO
+        ENDDO
+      ENDDO
+      DO LT=0,LMT
+        IF(MOD(AXVAR,2).EQ.0) THEN
+          CALL WIGNER_D_DP(-THETA,RLM,LT)
+        ELSE
+          CALL WIGNER_D_DP(THETA,RLM,LT)
+        ENDIF
+        KOFF=LT*LT
+        DO MS=-LT,LT
+          IF(AXVAR.LT.2) THEN
+            ZPHI=EXP(DCMPLX(0.D0,DBLE(MS)*PHI))
+          ELSE
+            ZPHI=EXP(DCMPLX(0.D0,-DBLE(MS)*PHI))
+          ENDIF
+          DO MT=-LT,LT
+            JS=KOFF+MS+LT+1
+            KT=KOFF+MT+LT+1
+            DT(JS,KT)=ZPHI*DBLE(RLM(MT,MS,LT))
+          ENDDO
+        ENDDO
+      ENDDO
+C
+C     Rotate source vector with D_source^T.
+      IF(SHELL_ONLY.EQ.1) THEN
+        DO IRHS=1,NRHS
+          DO LS=0,LMS
+            JOFF=LS*LS
+            DO MS=-LS,LS
+              JS=JOFF+MS+LS+1
+              XR(JS,IRHS)=DCMPLX(0.D0,0.D0)
+              DO MT=-LS,LS
+                IS=JOFF+MT+LS+1
+                XR(JS,IRHS)=XR(JS,IRHS)+DS(IS,JS)*
+     1                        X(JBASE+IS,IRHS)
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+      ELSE
+        DO IRHS=1,NRHS
+          DO JS=1,QS
+            XR(JS,IRHS)=DCMPLX(0.D0,0.D0)
+            DO IS=1,QS
+              XR(JS,IRHS)=XR(JS,IRHS)+DS(IS,JS)*
+     1                    X(JBASE+IS,IRHS)
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDIF
+C
+C     Axial pair block: only equal m couples for z-directed translation.
+      CALL BESPHE2(LMS+LMT+1,3,KR,H)
+      YR=DCMPLX(0.D0,0.D0)
+      IF(SHELL_ONLY.EQ.1) THEN
+        DO LT=0,LMT
+          TLK=DCMPLX(TL(LT,1,KTYP,JE))
+          KOFF=LT*LT
+          DO MT=-LT,LT
+            KT=KOFF+MT+LT+1
+            DO LS=0,LMS
+              JOFF=LS*LS
+              IF(ABS(MT).LE.LS) THEN
+                JS=JOFF+MT+LS+1
+                COEF=DCMPLX(0.D0,0.D0)
+                DO L=ABS(LS-LT),LS+LT,2
+                  COEF=COEF+(IC**L)*H(L)*
+     1              DSQRT(DBLE(2*L+1)/(4.D0*PI))*
+     2              GNTAB(L,JS,KT)
+                ENDDO
+                COEF=-TLK*COEF*ATT*4.D0*PI*IC
+                DO IRHS=1,NRHS
+                  YR(KT,IRHS)=YR(KT,IRHS)+COEF*XR(JS,IRHS)
+                ENDDO
+              ENDIF
+            ENDDO
+          ENDDO
+        ENDDO
+      ELSE
+        DO LT=0,LMT
+          TLK=DCMPLX(TL(LT,1,KTYP,JE))
+          KOFF=LT*LT
+          DO MT=-LT,LT
+            KT=KOFF+MT+LT+1
+            DO LS=0,LMS
+              JOFF=LS*LS
+              DO MS=-LS,LS
+                IF(MS.EQ.MT) THEN
+                  JS=JOFF+MS+LS+1
+                  COEF=DCMPLX(0.D0,0.D0)
+                  DO L=ABS(LS-LT),LS+LT,2
+                    COEF=COEF+(IC**L)*H(L)*
+     1                DSQRT(DBLE(2*L+1)/(4.D0*PI))*
+     2                GNTAB(L,JS,KT)
+                  ENDDO
+                  COEF=-TLK*COEF*ATT*4.D0*PI*IC
+                  DO IRHS=1,NRHS
+                    YR(KT,IRHS)=YR(KT,IRHS)+COEF*XR(JS,IRHS)
+                  ENDDO
+                ENDIF
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDIF
+C
+C     Rotate target vector back with conjugate(D_target).
+      IF(ALLOCATED(YTMP)) THEN
+        DO IRHS=1,NRHS
+          DO LT=0,LMT
+            KOFF=LT*LT
+            DO MT=-LT,LT
+              KT=KOFF+MT+LT+1
+              YTMP(KT,IRHS)=DCMPLX(0.D0,0.D0)
+              DO MS=-LT,LT
+                JS=KOFF+MS+LT+1
+                YTMP(KT,IRHS)=YTMP(KT,IRHS)+
+     1                      DCONJG(DT(KT,JS))*YR(JS,IRHS)
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+        YDIR=DCMPLX(0.D0,0.D0)
+        EXPKJ=DCMPLX(DX,DY)/DSQRT(DX*DX+DY*DY+DZ*DZ)
+        CALL SPH_HAR2(2*NL_M,DZ/DSQRT(DX*DX+DY*DY+DZ*DZ),
+     1                EXPKJ,YLM,LMS+LMT)
+        DO LT=0,LMT
+          TLK=DCMPLX(TL(LT,1,KTYP,JE))
+          KOFF=LT*LT
+          DO MT=-LT,LT
+            KT=KOFF+MT+LT+1
+            DO LS=0,LMS
+              JOFF=LS*LS
+              DO MS=-LS,LS
+                JS=JOFF+MS+LS+1
+                SUM_L=DCMPLX(0.D0,0.D0)
+                DO L=ABS(LS-LT),LS+LT,2
+                  M=MS-MT
+                  IF(ABS(M).LE.L) SUM_L=SUM_L+(IC**L)*H(L)*
+     1                 YLM(L,M)*GNTAB(L,JS,KT)
+                ENDDO
+                SUM_L=-TLK*SUM_L*ATT*4.D0*PI*IC
+                DO IRHS=1,NRHS
+                  YDIR(KT,IRHS)=YDIR(KT,IRHS)+
+     1                          SUM_L*X(JBASE+JS,IRHS)
+                ENDDO
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+        DIFFN=DCMPLX(0.D0,0.D0)
+        DENOM=DCMPLX(0.D0,0.D0)
+        DO IRHS=1,NRHS
+          DO KT=1,QT
+            DIFFN=DIFFN+DCONJG(YTMP(KT,IRHS)-YDIR(KT,IRHS))*
+     1                     (YTMP(KT,IRHS)-YDIR(KT,IRHS))
+            DENOM=DENOM+DCONJG(YDIR(KT,IRHS))*YDIR(KT,IRHS)
+          ENDDO
+        ENDDO
+        WRITE(6,*) 'AXIAL_PAIR_RELERR',DSQRT(DBLE(DIFFN)) /
+     1       MAX(DSQRT(DBLE(DENOM)),1.D-300),LMS,LMT,KR
+        DEALLOCATE(YTMP,YDIR)
+      ENDIF
+      IF(SHELL_ONLY.EQ.1) THEN
+        DO IRHS=1,NRHS
+          DO LT=0,LMT
+            KOFF=LT*LT
+            DO MT=-LT,LT
+              KT=KOFF+MT+LT+1
+              COEF=DCMPLX(0.D0,0.D0)
+              DO MS=-LT,LT
+                JS=KOFF+MS+LT+1
+                COEF=COEF+DCONJG(DT(KT,JS))*YR(JS,IRHS)
+              ENDDO
+              Y(KBASE+KT,IRHS)=Y(KBASE+KT,IRHS)+COEF
+            ENDDO
+          ENDDO
+        ENDDO
+      ELSE
+        DO IRHS=1,NRHS
+          DO KT=1,QT
+            COEF=DCMPLX(0.D0,0.D0)
+            DO JS=1,QT
+              COEF=COEF+DCONJG(DT(KT,JS))*YR(JS,IRHS)
+            ENDDO
+            Y(KBASE+KT,IRHS)=Y(KBASE+KT,IRHS)+COEF
+          ENDDO
+        ENDDO
+      ENDIF
+      DEALLOCATE(DS,DT,XR,YR)
+      RETURN
+      END
+
+C=======================================================================
+C
+
+      SUBROUTINE MS_AXIAL_PAIR_FAST(JE,NRHS,LMS,LMT,LMS_E,LMT_E,
+     1                              KTYP,LMAXMAX,QMAX,NGCACHE,
+     2                              GNTAB,FACT,XS,YT,KR,ATT,
+     3                              DX,DY,DZ,PAIR_MP,RLM,ZPHI,DL)
+C
+C   Zero-allocation fast axial pair action (AXVARC=1, SHELL_ONLY=1):
+C     - Computes Wigner small-d once per l=0..max(LMS_E,LMT_E) using
+C       precomputed FACT(0:2*NL_M).
+C     - Uses exp(i*m*phi) recurrence (1 cos/sin per pair).
+C     - Supports mixed-precision complex*8 rotation/translation when
+C       PAIR_MP=1 (IDEA-004 part B) and radial l_max(r) taper via
+C       LMS_E, LMT_E.
+C
+      USE DIM_MOD
+      USE TRANS_MOD
+      IMPLICIT NONE
+      INTEGER JE,NRHS,LMS,LMT,LMS_E,LMT_E,KTYP,LMAXMAX,QMAX
+      INTEGER NGCACHE,PAIR_MP
+      REAL*8 GNTAB(0:NGCACHE,QMAX,QMAX),FACT(0:2*NL_M)
+      COMPLEX*16 XS(QMAX,NRHS),YT(QMAX,NRHS)
+      REAL*8 KR,ATT,DX,DY,DZ
+      REAL*8 RLM(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,0:NL_M-1)
+      COMPLEX*16 ZPHI(-LMAXMAX:LMAXMAX)
+      COMPLEX*16 DL(-LMAXMAX:LMAXMAX,-LMAXMAX:LMAXMAX,0:LMAXMAX)
+      COMPLEX*16 XR(QMAX,NRHS),YR(QMAX,NRHS),H(0:2*NL_M)
+      COMPLEX*8  XR4(QMAX,NRHS),YR4(QMAX,NRHS)
+      COMPLEX*8  DL4(-LMAXMAX:LMAXMAX,-LMAXMAX:LMAXMAX,0:LMAXMAX)
+      COMPLEX*8  COEF4,SUM4
+      INTEGER LS,LT,MS,MT,L,JS,KT,IS,JOFF,KOFF,IRHS,LRMAX
+      INTEGER M1,M2,K,KMIN,KMAX,ISGN
+      REAL*8 PI,THETA,PHI,R,CB,SB,PREF,SUMK,SGN
+      REAL*8 SQ2L1(0:2*NL_M),INV_S4P,C_ATT
+      COMPLEX*16 IC,EPHI,TLK,COEF,ICP(0:3),SCALE
+      DATA PI /3.14159265358979323846D0/
+      DATA IC /(0.D0,1.D0)/
+      ICP(0)=(1.D0,0.D0)
+      ICP(1)=(0.D0,1.D0)
+      ICP(2)=(-1.D0,0.D0)
+      ICP(3)=(0.D0,-1.D0)
+C
+      LRMAX=MAX(LMS_E,LMT_E)
+      R=DSQRT(DX*DX+DY*DY+DZ*DZ)
+      THETA=DACOS(MAX(-1.D0,MIN(1.D0,DZ/R)))
+      PHI=DATAN2(DY,DX)
+      CB=DCOS(0.5D0*THETA)
+      SB=DSIN(0.5D0*THETA)
+      EPHI=DCMPLX(DCOS(PHI),DSIN(PHI))
+      ZPHI(0)=(1.D0,0.D0)
+      DO MS=1,LRMAX
+        ZPHI(MS)=ZPHI(MS-1)*EPHI
+        ZPHI(-MS)=DCONJG(ZPHI(MS))
+      ENDDO
+C
+C     Compute Wigner-D blocks D_l(ms,mt) = exp(i*ms*phi) d^l(mt,ms,th)
+      DO LS=0,LRMAX
+        DO M2=-LS,LS
+          DO M1=-LS,LS
+            KMIN=MAX(0,M2-M1)
+            KMAX=MIN(LS+M2,LS-M1)
+            SUMK=0.D0
+            PREF=DSQRT(FACT(LS+M2)*FACT(LS-M2)*FACT(LS+M1)*
+     1                 FACT(LS-M1))
+            DO K=KMIN,KMAX
+              ISGN=M1-M2+K
+              SGN=1.D0
+              IF(MOD(ISGN,2).NE.0) SGN=-1.D0
+              SUMK=SUMK+SGN*(PREF/
+     1             (FACT(LS+M2-K)*FACT(K)*FACT(LS-M1-K)*
+     2              FACT(K+M1-M2)))*
+     3             (CB**(2*LS+M2-M1-2*K))*(SB**(M1-M2+2*K))
+            ENDDO
+            RLM(M2,M1,LS)=SUMK
+          ENDDO
+        ENDDO
+        IF(PAIR_MP.EQ.1) THEN
+          DO MS=-LS,LS
+            DO MT=-LS,LS
+              DL4(MS,MT,LS)=CMPLX(ZPHI(MS)*RLM(MT,MS,LS),KIND=4)
+            ENDDO
+          ENDDO
+        ELSE
+          DO MS=-LS,LS
+            DO MT=-LS,LS
+              DL(MS,MT,LS)=ZPHI(MS)*RLM(MT,MS,LS)
+            ENDDO
+          ENDDO
+        ENDIF
+      ENDDO
+C
+      CALL BESPHE2(LMS_E+LMT_E+1,3,KR,H)
+      INV_S4P=1.D0/DSQRT(4.D0*PI)
+      DO L=0,LMS_E+LMT_E
+        SQ2L1(L)=DSQRT(DBLE(2*L+1))*INV_S4P
+      ENDDO
+      C_ATT=-ATT*4.D0*PI
+C
+      IF(PAIR_MP.EQ.1) THEN
+C       Mixed-precision complex*8 source rotate, axial translate,
+C       and target back-rotate; accumulate into complex*16 YT.
+        DO IRHS=1,NRHS
+          DO LS=0,LMS_E
+            JOFF=LS*LS+LS+1
+            DO MS=-LS,LS
+              SUM4=(0.0,0.0)
+              DO MT=-LS,LS
+                SUM4=SUM4+DL4(MT,MS,LS)*CMPLX(XS(JOFF+MT,IRHS),KIND=4)
+              ENDDO
+              XR4(JOFF+MS,IRHS)=SUM4
+            ENDDO
+          ENDDO
+        ENDDO
+        DO LT=0,LMT_E
+          KOFF=LT*LT+LT+1
+          DO MT=-LT,LT
+            DO IRHS=1,NRHS
+              YR4(KOFF+MT,IRHS)=(0.0,0.0)
+            ENDDO
+          ENDDO
+        ENDDO
+        DO LT=0,LMT_E
+          TLK=DCMPLX(TL(LT,1,KTYP,JE))
+          SCALE=TLK*(IC*C_ATT)
+          KOFF=LT*LT+LT+1
+          DO MT=-LT,LT
+            KT=KOFF+MT
+            DO LS=ABS(MT),LMS_E
+              JOFF=LS*LS+LS+1
+              JS=JOFF+MT
+              COEF=(0.D0,0.D0)
+              DO L=ABS(LS-LT),LS+LT,2
+                COEF=COEF+ICP(MOD(L,4))*H(L)*SQ2L1(L)*GNTAB(L,JS,KT)
+              ENDDO
+              COEF4=CMPLX(SCALE*COEF,KIND=4)
+              DO IRHS=1,NRHS
+                YR4(KT,IRHS)=YR4(KT,IRHS)+COEF4*XR4(JS,IRHS)
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+        DO IRHS=1,NRHS
+          DO LT=0,LMT_E
+            KOFF=LT*LT+LT+1
+            DO MT=-LT,LT
+              SUM4=(0.0,0.0)
+              DO MS=-LT,LT
+                SUM4=SUM4+CONJG(DL4(MT,MS,LT))*YR4(KOFF+MS,IRHS)
+              ENDDO
+              YT(KOFF+MT,IRHS)=YT(KOFF+MT,IRHS)+DCMPLX(SUM4)
+            ENDDO
+          ENDDO
+        ENDDO
+      ELSE
+C       Full FP64 complex*16 fast axial pair action
+        DO IRHS=1,NRHS
+          DO LS=0,LMS_E
+            JOFF=LS*LS+LS+1
+            DO MS=-LS,LS
+              COEF=(0.D0,0.D0)
+              DO MT=-LS,LS
+                COEF=COEF+DL(MT,MS,LS)*XS(JOFF+MT,IRHS)
+              ENDDO
+              XR(JOFF+MS,IRHS)=COEF
+            ENDDO
+          ENDDO
+        ENDDO
+        DO LT=0,LMT_E
+          KOFF=LT*LT+LT+1
+          DO MT=-LT,LT
+            DO IRHS=1,NRHS
+              YR(KOFF+MT,IRHS)=(0.D0,0.D0)
+            ENDDO
+          ENDDO
+        ENDDO
+        DO LT=0,LMT_E
+          TLK=DCMPLX(TL(LT,1,KTYP,JE))
+          SCALE=TLK*(IC*C_ATT)
+          KOFF=LT*LT+LT+1
+          DO MT=-LT,LT
+            KT=KOFF+MT
+            DO LS=ABS(MT),LMS_E
+              JOFF=LS*LS+LS+1
+              JS=JOFF+MT
+              COEF=(0.D0,0.D0)
+              DO L=ABS(LS-LT),LS+LT,2
+                COEF=COEF+ICP(MOD(L,4))*H(L)*SQ2L1(L)*GNTAB(L,JS,KT)
+              ENDDO
+              COEF=SCALE*COEF
+              DO IRHS=1,NRHS
+                YR(KT,IRHS)=YR(KT,IRHS)+COEF*XR(JS,IRHS)
+              ENDDO
+            ENDDO
+          ENDDO
+        ENDDO
+        DO IRHS=1,NRHS
+          DO LT=0,LMT_E
+            KOFF=LT*LT+LT+1
+            DO MT=-LT,LT
+              COEF=(0.D0,0.D0)
+              DO MS=-LT,LT
+                COEF=COEF+DCONJG(DL(MT,MS,LT))*YR(KOFF+MS,IRHS)
+              ENDDO
+              YT(KOFF+MT,IRHS)=YT(KOFF+MT,IRHS)+COEF
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDIF
+      RETURN
+      END
+
+C=======================================================================
+C
+
+      SUBROUTINE MS_AXIAL_PAIR_CACHED(JE,NRHS,LMS,LMT,KTYP,LMAXMAX,
+     1                                QMAX,NPACK,PACK_OFF,DL_B,AX_S,
+     2                                XS,YT)
+C
+C   Exact FP64 axial pair action using cached distinct-bond Wigner-D
+C   blocks DL_B and radial-shell axial table AX_S.  Target t-matrix
+C   TL(LT,1,KTYP,JE) is applied live.  Adds result into YT.
+C
+      USE DIM_MOD
+      USE TRANS_MOD
+      IMPLICIT NONE
+      INTEGER JE,NRHS,LMS,LMT,KTYP,LMAXMAX,QMAX,NPACK
+      INTEGER PACK_OFF(0:LMAXMAX)
+      COMPLEX*16 DL_B(NPACK)
+      COMPLEX*16 AX_S(0:LMAXMAX,0:LMAXMAX,-LMAXMAX:LMAXMAX)
+      COMPLEX*16 XS(QMAX,NRHS),YT(QMAX,NRHS)
+      COMPLEX*16 XR(QMAX,NRHS),YR(QMAX,NRHS)
+      COMPLEX*16 TLK,COEF,DVAL
+      INTEGER LS,LT,MS,MT,JOFF,KOFF,IRHS,IDX,NW,BOF,JS,KT
+C
+C     Source rotation: XR(ms) = sum_mt D(mt,ms) * XS(mt)
+C     (DL_B stores D(a,b,l) at PACK_OFF(l)+(b+l)*(2l+1)+(a+l)+1)
+      DO IRHS=1,NRHS
+        DO LS=0,LMS
+          JOFF=LS*LS+LS+1
+          NW=2*LS+1
+          BOF=PACK_OFF(LS)
+          DO MS=-LS,LS
+            IDX=BOF+(MS+LS)*NW+1
+            COEF=(0.D0,0.D0)
+            DO MT=-LS,LS
+              COEF=COEF+DL_B(IDX)*XS(JOFF+MT,IRHS)
+              IDX=IDX+1
+            ENDDO
+            XR(JOFF+MS,IRHS)=COEF
+          ENDDO
+        ENDDO
+      ENDDO
+C
+C     Axial translation (diagonal in m) with live target TL(lt)
+      DO LT=0,LMT
+        KOFF=LT*LT+LT+1
+        TLK=DCMPLX(TL(LT,1,KTYP,JE))
+        DO MT=-LT,LT
+          KT=KOFF+MT
+          DO IRHS=1,NRHS
+            YR(KT,IRHS)=(0.D0,0.D0)
+          ENDDO
+          DO LS=ABS(MT),LMS
+            JS=LS*LS+LS+1+MT
+            COEF=TLK*AX_S(LS,LT,MT)
+            DO IRHS=1,NRHS
+              YR(KT,IRHS)=YR(KT,IRHS)+COEF*XR(JS,IRHS)
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDDO
+C
+C     Target back-rotation: YT(mt) += sum_ms conjg(D(mt,ms)) * YR(ms)
+C     (ms outer, mt inner gives stride-1 access in DL_B)
+      DO IRHS=1,NRHS
+        DO LT=0,LMT
+          KOFF=LT*LT+LT+1
+          NW=2*LT+1
+          BOF=PACK_OFF(LT)
+          DO MS=-LT,LT
+            DVAL=YR(KOFF+MS,IRHS)
+            IDX=BOF+(MS+LT)*NW+1
+            DO MT=-LT,LT
+              YT(KOFF+MT,IRHS)=YT(KOFF+MT,IRHS)
+     1                         +DCONJG(DL_B(IDX))*DVAL
+              IDX=IDX+1
+            ENDDO
+          ENDDO
+        ENDDO
+      ENDDO
+      RETURN
+      END
+
+C=======================================================================
+C
+
+      SUBROUTINE WIGNER_D_DP(BETA,RLM,L)
+C
+C   Double-precision Wigner small-d matrix d^L(BETA), stored as
+C   RLM(M2,M1,L) with M2 the row index (same index order as DJMN2).
+C   Closed sum over K, all arithmetic in REAL*8.
+C
+      USE DIM_MOD
+      INTEGER L
+      REAL*8 BETA
+      REAL*8 RLM(-NL_M+1:NL_M-1,-NL_M+1:NL_M-1,0:NL_M-1)
+      REAL*8 FACT(0:2*NL_M)
+      REAL*8 CB,SB,PREF,SUMK,SGN
+      INTEGER M1,M2,K,KMIN,KMAX,ISGN
+      FACT(0)=1.D0
+      DO K=1,2*NL_M
+        FACT(K)=FACT(K-1)*DBLE(K)
+      ENDDO
+      CB=DCOS(0.5D0*BETA)
+      SB=DSIN(0.5D0*BETA)
+      DO M2=-L,L
+        DO M1=-L,L
+          KMIN=MAX(0,M2-M1)
+          KMAX=MIN(L+M2,L-M1)
+          SUMK=0.D0
+          DO K=KMIN,KMAX
+            ISGN=M1-M2+K
+            SGN=1.D0
+            IF(MOD(ISGN,2).NE.0) SGN=-1.D0
+            PREF=DSQRT(FACT(L+M2)*FACT(L-M2)*FACT(L+M1)*FACT(L-M1))
+     1        /(FACT(L+M2-K)*FACT(K)*FACT(L-M1-K)*FACT(K+M1-M2))
+            SUMK=SUMK+SGN*PREF*CB**(2*L+M2-M1-2*K)*SB**(M1-M2+2*K)
+          ENDDO
+          RLM(M2,M1,L)=SUMK
+        ENDDO
+      ENDDO
+      RETURN
+      END
