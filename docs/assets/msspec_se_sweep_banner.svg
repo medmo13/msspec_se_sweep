@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 280" width="1280" height="280" role="img" aria-label="msspec_se_sweep banner">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b172a"/>
+      <stop offset="55%" stop-color="#122745"/>
+      <stop offset="100%" stop-color="#17345a"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="82%" cy="52%" r="36%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1280" height="280" rx="14" fill="url(#bg)"/>
+  <rect width="1280" height="280" rx="14" fill="url(#glow)"/>
+  <rect x="0" y="0" width="1280" height="5" rx="2" fill="url(#accent)"/>
+
+  <!-- Outgoing spherical wavefronts (K_f) & backscattering arcs (K_b) -->
+  <g fill="none" stroke-linecap="round">
+    <circle cx="1040" cy="145" r="36" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.6"/>
+    <circle cx="1040" cy="145" r="70" stroke="#38bdf8" stroke-opacity="0.48" stroke-width="1.5"/>
+    <circle cx="1040" cy="145" r="106" stroke="#34d399" stroke-opacity="0.34" stroke-width="1.4" stroke-dasharray="7 6"/>
+    <circle cx="1040" cy="145" r="144" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="5 8"/>
+    <path d="M 960 110 Q 1000 85 1040 145" stroke="#f59e0b" stroke-opacity="0.72" stroke-width="2" stroke-dasharray="4 4"/>
+    <path d="M 1126 178 Q 1085 198 1040 145" stroke="#f59e0b" stroke-opacity="0.65" stroke-width="2" stroke-dasharray="4 4"/>
+  </g>
+
+  <!-- Lattice scatterers & core-hole emitter -->
+  <g>
+    <circle cx="980" cy="108" r="6" fill="#94a3b8" fill-opacity="0.9"/>
+    <circle cx="1104" cy="96" r="6" fill="#94a3b8" fill-opacity="0.9"/>
+    <circle cx="956" cy="186" r="6" fill="#94a3b8" fill-opacity="0.9"/>
+    <circle cx="1126" cy="178" r="6.5" fill="#94a3b8" fill-opacity="0.9"/>
+    <circle cx="1040" cy="64" r="5" fill="#64748b" fill-opacity="0.8"/>
+    <circle cx="1040" cy="224" r="5" fill="#64748b" fill-opacity="0.8"/>
+    <circle cx="1040" cy="145" r="10" fill="#38bdf8"/>
+    <circle cx="1040" cy="145" r="4.5" fill="#ffffff"/>
+    <text x="1056" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#bae6fd">e⁻ (K_f + K_b)</text>
+  </g>
+
+  <!-- Wordmark & scientific subtitle -->
+  <text x="64" y="102" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="48" font-weight="800" letter-spacing="1.2" fill="#f8fafc">MSSPEC_SE_SWEEP</text>
+  <text x="66" y="142" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="400" fill="#cbd5e1">Forward–backward regrouped multiple-scattering series (K = K_f + K_b) for photoelectron diffraction</text>
+  <rect x="66" y="166" width="520" height="2" rx="1" fill="url(#accent)" opacity="0.85"/>
+  <text x="66" y="202" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#93c5fd">Fortran / OpenMP  ·  Mixed-precision CUDA  ·  Radial outward ordering  ·  Full standalone MsSpec  ·  GPL-3.0</text>
+  <text x="66" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#94a3b8">v0.0.1  ·  Matrix-free vector storage O(N n_c)  ·  Converges for ρ(K) ≥ 1 where Watson series diverges</text>
+</svg>

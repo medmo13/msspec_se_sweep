@@ -1,28 +1,65 @@
-# msspec_se_sweep
+<p align="center">
+  <img src="docs/assets/msspec_se_sweep_banner.svg" alt="msspec_se_sweep banner" width="100%"/>
+</p>
 
-Complete, standalone, buildable **MsSpec** codebase integrating the matrix-free **forward–backward regrouped multiple-scattering series** ($\mathbf{K} = \mathbf{K}_{\mathrm{f}} + \mathbf{K}_{\mathrm{b}}$) for photoelectron diffraction (PED), with radial outward atom ordering, distinct-bond caching, OpenMP CPU execution, and mixed-precision CUDA acceleration.
+<p align="center">
+  <a href="https://github.com/medmo13/msspec_se_sweep/actions/workflows/ci.yml"><img src="https://github.com/medmo13/msspec_se_sweep/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://github.com/medmo13/msspec_se_sweep/releases/tag/v0.0.1"><img src="https://img.shields.io/badge/release-v0.0.1-blue.svg" alt="Release v0.0.1"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License: GPL-3.0"/></a>
+  <img src="https://img.shields.io/badge/Fortran%20%7C%20OpenMP-CUDA-0ea5e9.svg" alt="Fortran OpenMP CUDA"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-3776AB.svg" alt="Python 3.8+"/>
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#key-capabilities">Capabilities</a> ·
+  <a href="#results-preview">Results Preview</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#environment-variables">Environment Variables</a> ·
+  <a href="#verification">Verification</a> ·
+  <a href="#citation">Citation</a>
+</p>
+
+---
 
 ## Overview
 
-Quantitative PED solves the finite-cluster multiple-scattering linear system
+`msspec_se_sweep` provides the complete, standalone, buildable **MsSpec** codebase integrating a matrix-free **forward–backward regrouped multiple-scattering series** ($\mathbf{K} = \mathbf{K}_{\mathrm{f}} + \mathbf{K}_{\mathrm{b}}$) for photoelectron diffraction (PED), with radial outward atom ordering, distinct-bond caching, OpenMP CPU execution, and mixed-precision CUDA acceleration.
+
+Quantitative PED solves the finite-cluster multiple-scattering equation
 
 $$(\mathbf{I} - \mathbf{K})\,\boldsymbol{\tau} = \mathbf{b}, \qquad \mathbf{K} = \mathbf{G}_0\mathbf{T},$$
 
-where $\mathbf{G}_0$ is the free-electron propagator, $\mathbf{T}$ collects the single-site atomic scattering matrices, and $\mathbf{b}$ is the dipole-excited core-hole source. Direct dense matrix inversion requires $O(N^2)$ storage, while the standard Watson path series diverges whenever the spectral radius satisfies $\rho(\mathbf{K}) \ge 1$ (common at low kinetic energies $E_k \lesssim 100\text{ eV}$ and for strongly scattering crystals).
-
-Ordering atomic sites radially outward from the emitting core hole splits the kernel into outgoing ($\mathbf{K}_{\mathrm{f}}$, $i > j$) and backscattering ($\mathbf{K}_{\mathrm{b}}$, $i < j$) parts. At fixed scattering order $m$ and damping $\omega \in (0, 1]$, the partial sum is
+where $\mathbf{G}_0$ is the free-electron propagator, $\mathbf{T}$ collects the single-site atomic scattering matrices, and $\mathbf{b}$ is the dipole-excited core-hole source. Ordering atomic sites radially outward from the emitting core hole splits $\mathbf{K} = \mathbf{K}_{\mathrm{f}} + \mathbf{K}_{\mathrm{b}}$ into outgoing ($i > j$) and backscattering ($i < j$) blocks. At fixed scattering order $m$ and damping $\omega \in (0, 1]$, the partial sum is
 
 $$\boldsymbol{\tau}^{(m)} = \sum_{q=0}^{m-1} \mathbf{M}_\omega^{\,q}\mathbf{c}_\omega, \qquad \mathbf{M}_\omega = (\mathbf{I} - \omega\mathbf{K}_{\mathrm{f}})^{-1}\!\left[(1 - \omega)\mathbf{I} + \omega\mathbf{K}_{\mathrm{b}}\right], \qquad \mathbf{c}_\omega = \omega(\mathbf{I} - \omega\mathbf{K}_{\mathrm{f}})^{-1}\mathbf{b}.$$
 
-Each scattering order performs one streamed matrix-free pass storing only vectors of length $N$ per dipole-allowed source column.
+Each scattering order performs one streamed matrix-free pass storing only vectors of length $N$ per dipole-allowed source column, enabling converged calculations both at low kinetic energies ($\rho(\mathbf{K}) \ge 1$) and on clusters exceeding dense matrix-inversion memory.
 
-## Features
+## Key Capabilities
 
-- **Complete runnable MsSpec package:** Full Fortran, Python, and C++/CUDA build tree (`code/`) including `PHAGEN`, matrix inversion, factorised Rehr–Albers series expansion, and the matrix-free forward–backward series.
-- **Fixed-order and residual-checked modes:** Supports fixed scattering order $m$ (`MSSPEC_SWEEP_CONVERGE=0`) with a single post-order residual diagnostic, and optional residual-checked stopping (`MSSPEC_SWEEP_CONVERGE=1`).
-- **Radial outward ordering and bond caching:** Orders atoms outward from the emitter and caches distinct Wigner-$D$ rotations and axial translation factors up to a configurable memory cap.
-- **CPU (OpenMP) and CUDA GPU backends:** Builds cleanly on CPU with `gfortran`/`OpenMP` and on NVIDIA GPUs with `CUDA=1` (single-precision inner contractions with double-precision state vectors and residuals).
-- **Self-contained verification:** Includes `./install.sh --test` (Au(001) `4f` at `30 eV` vs. dense LU) and algebraic verification scripts in `scripts/`.
+| Component | Physical & Numerical Features |
+| --- | --- |
+| **Complete MsSpec tree (`code/`)** | Full Python, Fortran, and C++/CUDA build including `PHAGEN`, dense matrix inversion, factorised Rehr–Albers series, and the forward–backward series |
+| **Matrix-free CPU solver (`ms_sweep_mf.f`)** | OpenMP-parallel forward–backward series supporting fixed-order ($m$) and residual-checked modes with radial outward ordering |
+| **Mixed-precision CUDA backend (`ms_sweep_gpu.cu`)** | Single-precision inner propagator contractions with double-precision state vectors, residuals, and CUDA graph capture |
+| **Distinct-bond caching** | Deduplicates equivalent Wigner-$D$ rotations and axial translation factors within $10^{-5}$ Å up to a configurable memory cap |
+| **Automated verification (`./install.sh --test`)** | Self-contained Au(001) `30 eV` polar PED check vs. exact dense matrix inversion (`LU`) on both CPU and CUDA GPUs |
+
+## Results Preview
+
+1D polar ($\theta$) scans comparing exact **Matrix Inversion (LU)**, the outward **Forward–Backward series** ($\omega = 0.75$), and the **Standard Rehr–Albers series** (order 6) across divergent ($\rho(\mathbf{K}) \ge 1$) and convergent ($\rho(\mathbf{K}) < 1$) regimes:
+
+<p align="center">
+  <img src="docs/assets/fig_theta_materials.png" alt="1D polar scans vs LU and standard series" width="92%"/>
+</p>
+
+Full-hemisphere 2D stereographic projection maps (`4,369` directions, $r = \tan(\theta/2)$) comparing **Matrix Inversion (LU)**, **Forward–Backward series**, and signed residual $\Delta I / I_{\max}$:
+
+<p align="center">
+  <img src="docs/assets/fig_stereo_materials.png" alt="2D stereographic projection maps vs LU" width="90%"/>
+</p>
 
 ## Repository Structure
 
@@ -36,9 +73,13 @@ msspec_se_sweep/
 │       │   └── ms_sweep_gpu_stub.f    # CPU-only stub when SWEEP_CUDA=0
 │       └── gpu/
 │           └── ms_sweep_gpu.cu        # Mixed-precision CUDA forward–backward backend
+├── docs/assets/             # Hero banner and verification plots
 ├── examples/                # Runnable verification example (LU vs. forward–backward series)
-├── scripts/                 # Algebraic checks and figure/validation scripts
+├── scripts/                 # Algebraic checks and validation scripts
+├── .github/                 # CI workflow and issue templates
 ├── install.sh               # Automated build, optional pip install, and verification script
+├── CHANGELOG.md             # Release notes (starting at v0.0.1)
+├── CONTRIBUTING.md          # Contribution guide
 ├── CITATION.cff             # Citation metadata
 ├── .zenodo.json             # Zenodo archive metadata
 └── LICENSE                  # GNU General Public License v3.0
@@ -66,7 +107,7 @@ cd msspec_se_sweep
 ./install.sh --cuda --test
 ```
 
-Pass `--pip` to install `msspec` directly into the active Python environment (`./install.sh --pip --cuda --test`), or override `PYTHON=/path/to/python`, `CUDA_ARCH=sm_86`, or `SWEEP_CUDA_ARCH=sm_86`.
+Pass `--pip` to install `msspec` into the active Python environment (`./install.sh --pip --cuda --test`), or override `PYTHON=/path/to/python`, `CUDA_ARCH=...`, or `SWEEP_CUDA_ARCH=...`.
 
 ## Quickstart
 
@@ -109,15 +150,14 @@ Add `--gpu` when built with `./install.sh --cuda` to exercise the mixed-precisio
 
 ## Verification
 
-Run the standalone algebraic checks with:
+Run the automated build test and standalone algebraic checks:
 
 ```bash
+./install.sh --test
 python3 scripts/check_paths.py
 python3 scripts/check_sor_identities.py
 python3 scripts/check_wutong_claim.py
 ```
-
-Additional drivers in `scripts/` reproduce the fixed-order checks (`run_fixed_order_check.py`), experimental Sb/Ag(111) comparison (`run_exp_sbag111.py`), and spectral-radius figure (`fig_c10.py`). Scripts referencing external digitized experimental data accept paths via environment variables or local placement.
 
 ## Acknowledgements
 
@@ -125,7 +165,18 @@ This work builds on the MsSpec package provided by Didier Sébilleau. Code devel
 
 ## Citation
 
-If you use this software in published work, please cite it using [`CITATION.cff`](CITATION.cff) together with the MsSpec reference:
+If you use this software in published work, please cite [`CITATION.cff`](CITATION.cff) together with the MsSpec reference:
+
+```bibtex
+@software{benaissa_msspec_se_sweep_2026,
+  author  = {Benaissa, Mohammed},
+  title   = {msspec\_se\_sweep: Matrix-Free Forward--Backward Multiple-Scattering Series for MsSpec},
+  version = {0.0.1},
+  year    = {2026},
+  url     = {https://github.com/medmo13/msspec_se_sweep},
+  license = {GPL-3.0-or-later}
+}
+```
 
 - D. Sébilleau, C. R. Natoli, G. M. Gavaza, H. Zhao, F. Da Pieve, and K. Hatada, *Computer Physics Communications* **182**, 2567–2579 (2011).
 

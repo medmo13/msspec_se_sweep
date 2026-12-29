@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Fortran and BLAS/LAPACK toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gfortran make liblapack-dev libblas-dev
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy ase meson ninja
+
+      - name: Build MsSpec (CPU) and run forward-backward vs. LU test
+        run: |
+          ./install.sh --test
+
+      - name: Run standalone algebraic verification scripts
+        run: |
+          python3 scripts/check_paths.py
+          python3 scripts/check_sor_identities.py
+          python3 scripts/check_wutong_claim.py
